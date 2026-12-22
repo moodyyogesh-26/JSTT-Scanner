@@ -1869,6 +1869,9 @@ else:
             else:
                 st.error("No F&O Bhavcopy found.")
         _render_manual_upload("Strike_Selection", "Upload Strike Selection (CSV/ZIP)", "fo_strike_up", "Strike Selection")
+        meta = load_meta()
+        if "Strike_Selection" in meta and os.path.exists(FILES["Strike_Selection"]):
+            st.caption(f"📅 Strike Data: {meta['Strike_Selection']}")
 
         fo_range = st.date_input(
             "F&O OHLC Date / Range",
