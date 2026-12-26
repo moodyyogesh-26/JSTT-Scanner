@@ -15,7 +15,7 @@ Streamlit multi-asset **JSTT Scanner v7.0** combining the Definedge/Upstox API i
 - **Spot & Indices Tab**
   - All 15 stock groups (`High Alpha 1`, `High Alpha 2`, `Banks`, `IT`, `Auto`, `Healthcare`, `Finance`, `Realty`, `Metal`, `Energy`, `PSE`, `FMCG`, `Service`, `Infra`, `Consumer Durables`) + `All Groups` + `All Spot` (full F&O universe)
   - All 13 NSE sector indices (`show_idx_tb` toggle)
-  - Timeframes: `5`, `15`, `30`, `60` (default), `120`, `240`, `D`
+  - Timeframes: `5`, `15` (default), `30`, `60`, `120`, `240`, `D`
   - Graceful fallback to **NSE CM Bhavcopy** when offline
 - **Options Tab**
   - Near / Next month ATM `CE` & `PE` options from NSE UDiFF F&O Bhavcopy + `NSE.json`

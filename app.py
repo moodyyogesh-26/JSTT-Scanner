@@ -530,6 +530,7 @@ def render_header(
     is_live: bool = False,
     data_mode: str = "",
     htf_info: str = "",
+    target_exp=None,
 ) -> None:
     now_str = get_ist_now().strftime("%H:%M:%S")
     feed_pill = ""
@@ -546,6 +547,16 @@ def render_header(
             )
     mode_pill = f'<span class="js-pill js-pill-mode">{data_mode}</span>' if data_mode else ""
     htf_pill = f'<span class="js-pill">HTFSMA: {htf_info}</span>' if htf_info else ""
+    exp_pill = ""
+    if target_exp is not None:
+        exp_date = pd.to_datetime(target_exp).date()
+        days_left = max(0, (exp_date - get_ist_now().date()).days)
+        exp_str = target_exp.strftime("%d-%b-%Y") if hasattr(target_exp, "strftime") else str(target_exp)
+        exp_pill = (
+            f'<span class="js-pill js-pill-mode" style="gap:8px;">'
+            f'<span class="js-dte-chip">{days_left} DTE</span>'
+            f'📅 {exp_str}</span>'
+        )
     time_pill = f'<span class="js-pill">🕒 {now_str} IST</span>'
 
     logo_b64 = _load_logo_b64()
@@ -555,13 +566,13 @@ def render_header(
         else ""
     )
 
-    badges_html = "".join(p for p in (mode_pill, htf_pill, feed_pill, time_pill) if p)
+    badges_html = "".join(p for p in (mode_pill, htf_pill, feed_pill, exp_pill, time_pill) if p)
     st.markdown(
         f'<div class="js-topbar">'
         f'<div class="js-brand">{logo_html}'
         f'<div>'
         f'<div class="js-title">JSTT Scanner</div>'
-        f'<div class="js-subtitle">Multi-Asset JSTT Scanner v7.0 · Strength Meter / JSTT Cloud / HTF CR / BO · Spot &amp; Options</div>'
+        f'<div class="js-subtitle">Multi-Asset JSTT Scanner v7.0 · Strength Meter / JSTT Cloud / HTF CR / BO · Options · Spot &amp; Indices</div>'
         f'</div></div>'
         f'<div class="js-badges">{badges_html}</div>'
         f'</div>',
@@ -576,7 +587,8 @@ CLOUD_FILTER_OPTIONS = ["All", "Up", "Down", "Zone", "► Inside", "Green Cloud"
 
 DEFAULT_FILTERS: Dict[str, Any] = {
     "search": "",
-    "scan_tf": "60",
+    "scan_tf": "15",
+    "use_stock_group": False,
     "group_sel": "High Alpha 1",
     "sort_by": "Percentage",
     "bo_period": "PD",
@@ -595,7 +607,7 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "filter_extremes1": 80,
     "filter_extremes2": 20,
     "filter_ltp_on": True,
-    "filter_ltp_val": 1000.0,
+    "filter_ltp_val": 1500.0,
     # Design / Columns
     "show_stock_tb": True,
     "show_idx_tb": False,
@@ -673,18 +685,37 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             max_lot = str(sf.get("max_lot", "300"))
 
         st.caption("Scan Settings")
-        g_list = list(STOCK_GROUPS.keys()) + ["All Groups"]
-        group_sel = st.selectbox(
+
+        def _on_toggle_stock_group() -> None:
+            if st.session_state.get("jsw_use_group"):
+                st.session_state["_fo_scope_choice"] = "Selected Group"
+                st.session_state["_spot_scope_choice"] = "Selected Group"
+                st.session_state["fo_scope_radio_grp"] = "Selected Group"
+                st.session_state["spot_scope_radio_grp"] = "Selected Group"
+
+        use_stock_group = st.checkbox(
             "Stock Group",
-            options=g_list,
-            index=g_list.index(sf["group_sel"]) if sf["group_sel"] in g_list else 0,
-            key="jsw_group",
+            value=bool(sf.get("use_stock_group", False)),
+            help="Turn ON to enable the Stock Group selector and automatically switch to 'Selected Group' scope alongside All F&O / All Spot.",
+            on_change=_on_toggle_stock_group,
+            key="jsw_use_group",
         )
+        if use_stock_group:
+            g_list = list(STOCK_GROUPS.keys()) + ["All Groups"]
+            group_sel = st.selectbox(
+                "Select Group",
+                options=g_list,
+                index=g_list.index(sf["group_sel"]) if sf["group_sel"] in g_list else 0,
+                help="Sector/alpha stock basket used when 'Selected Group' scope is active.",
+                key="jsw_group",
+            )
+        else:
+            group_sel = sf.get("group_sel", "High Alpha 1")
         c1, c2 = st.columns(2)
         scan_tf = c1.selectbox(
             "Scan TF",
             options=SCAN_TF_OPTIONS,
-            index=SCAN_TF_OPTIONS.index(sf["scan_tf"]) if sf["scan_tf"] in SCAN_TF_OPTIONS else 3,
+            index=SCAN_TF_OPTIONS.index(sf["scan_tf"]) if sf["scan_tf"] in SCAN_TF_OPTIONS else 1,
             key="jsw_tf",
         )
         sort_by = c2.selectbox(
@@ -835,6 +866,7 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
         st.session_state["js_filters"] = {
             "search": search,
             "scan_tf": scan_tf,
+            "use_stock_group": use_stock_group,
             "group_sel": group_sel,
             "sort_by": sort_by,
             "bo_period": bo_period,
@@ -1923,6 +1955,20 @@ force_refresh = st.session_state.pop("force_refresh_js", False)
 st.session_state["_outer_ran"] = True
 
 pre_sf = st.session_state.get("js_filters", dict(DEFAULT_FILTERS))
+header_target_exp = None
+strike_file_hdr = FILES["Strike_Selection"] if os.path.exists(FILES["Strike_Selection"]) else None
+if not fo_json_df.empty and os.path.exists(FILES["FO_Bhavcopy"]):
+    _, header_target_exp, _ = _cached_fo_bhavcopy(
+        FILES["FO_Bhavcopy"],
+        _file_sig(FILES["FO_Bhavcopy"]),
+        strike_file_hdr,
+        _file_sig(strike_file_hdr),
+        _file_sig(NSE_JSON_PATH),
+        target_expiry_idx,
+        pre_sf["bo_period"],
+        fo_json_df,
+    )
+
 htf_candles, htf_target = compute_htfsma_length(
     pre_sf["scan_tf"],
     htf_len_base=int(pre_sf["htf_len_base"]),
@@ -1937,14 +1983,15 @@ render_header(
     is_live=bool(access_token),
     data_mode=mode_label,
     htf_info=htf_badge,
+    target_exp=header_target_exp,
 )
 
-tab_eq, tab_fo = st.tabs(
-    ["📈 Spot & Indices", "⚡ Options"],
+tab_fo, tab_eq = st.tabs(
+    ["⚡ Options", "📈 Spot & Indices"],
     key="main_section_tabs",
     on_change="rerun",
 )
-is_options_tab = st.session_state.get("main_section_tabs") == "⚡ Options"
+is_options_tab = (st.session_state.get("main_section_tabs") or "⚡ Options") == "⚡ Options"
 sf = render_filter_sidebar(show_options_controls=is_options_tab)
 
 with tab_eq:
@@ -1967,15 +2014,28 @@ with tab_eq:
                 return
 
             if cur_sf["show_stock_tb"]:
-                spot_scope = st.radio(
-                    "Spot Scope",
-                    options=["Selected Group", "All Spot"],
-                    index=0,
-                    horizontal=True,
-                    format_func=lambda x: f"Selected Group ({cur_sf['group_sel']})" if x == "Selected Group" else x,
-                    key="spot_scope_radio",
-                    label_visibility="collapsed",
-                )
+                if cur_sf.get("use_stock_group", False):
+                    _spot_opts = ["All Spot", "Selected Group"]
+                    _spot_saved = st.session_state.get("_spot_scope_choice", "Selected Group")
+                    spot_scope = st.radio(
+                        "Spot Scope",
+                        options=_spot_opts,
+                        index=_spot_opts.index(_spot_saved) if _spot_saved in _spot_opts else 1,
+                        horizontal=True,
+                        format_func=lambda x: f"Selected Group ({cur_sf['group_sel']})" if x == "Selected Group" else x,
+                        on_change=lambda: st.session_state.__setitem__("_spot_scope_choice", st.session_state.get("spot_scope_radio_grp", "Selected Group")),
+                        key="spot_scope_radio_grp",
+                        label_visibility="collapsed",
+                    )
+                else:
+                    spot_scope = st.radio(
+                        "Spot Scope",
+                        options=["All Spot"],
+                        index=0,
+                        horizontal=True,
+                        key="spot_scope_radio_all",
+                        label_visibility="collapsed",
+                    )
                 use_spot_group = spot_scope == "Selected Group"
                 if use_spot_group:
                     stock_syms = _get_group_symbols(cur_sf["group_sel"])
@@ -2087,15 +2147,28 @@ with tab_fo:
                     cur_sf = st.session_state.get("js_filters", dict(DEFAULT_FILTERS))
                     fo_sf = dict(cur_sf, filter_ltp_on=False)
 
-                    opt_scope = st.radio(
-                        "Options Scope",
-                        options=["Selected Group", "All F&O"],
-                        index=0,
-                        horizontal=True,
-                        format_func=lambda x: f"Selected Group ({fo_sf['group_sel']})" if x == "Selected Group" else x,
-                        key="fo_scope_radio",
-                        label_visibility="collapsed",
-                    )
+                    if fo_sf.get("use_stock_group", False):
+                        _fo_opts = ["All F&O", "Selected Group"]
+                        _fo_saved = st.session_state.get("_fo_scope_choice", "Selected Group")
+                        opt_scope = st.radio(
+                            "Options Scope",
+                            options=_fo_opts,
+                            index=_fo_opts.index(_fo_saved) if _fo_saved in _fo_opts else 1,
+                            horizontal=True,
+                            format_func=lambda x: f"Selected Group ({fo_sf['group_sel']})" if x == "Selected Group" else x,
+                            on_change=lambda: st.session_state.__setitem__("_fo_scope_choice", st.session_state.get("fo_scope_radio_grp", "Selected Group")),
+                            key="fo_scope_radio_grp",
+                            label_visibility="collapsed",
+                        )
+                    else:
+                        opt_scope = st.radio(
+                            "Options Scope",
+                            options=["All F&O"],
+                            index=0,
+                            horizontal=True,
+                            key="fo_scope_radio_all",
+                            label_visibility="collapsed",
+                        )
                     use_group_scope = opt_scope == "Selected Group"
                     if use_group_scope and fo_sf["group_sel"] != "All Groups":
                         grp_syms = set(_get_group_symbols(fo_sf["group_sel"]))
@@ -2134,18 +2207,8 @@ with tab_fo:
                     ]
 
                     fc1, fc2 = st.columns([4.2, 1.8], vertical_alignment="center")
-                    expiry_pill_html = ""
-                    if target_exp is not None:
-                        exp_date = pd.to_datetime(target_exp).date()
-                        days_left = max(0, (exp_date - get_ist_now().date()).days)
-                        expiry_pill_html = (
-                            f'<span class="js-pill js-pill-mode" style="gap:8px;">'
-                            f'<span class="js-dte-chip">{days_left} DTE</span>'
-                            f'<span>📅 {exp_str}</span></span>'
-                        )
                     fc1.markdown(
                         f'<div class="js-meta-row">'
-                        f'{expiry_pill_html}'
                         f'<span>TF: <strong>{fo_sf["scan_tf"]}</strong> · '
                         f'BO ({fo_sf["bo_period"]}, ≥{fo_sf["c_size_pct_val"]:.2f}% body) · '
                         f'Candles loaded: <strong>{loaded_cnt}/{len(scoped_keys)}</strong></span>'
