@@ -1400,6 +1400,13 @@ def _render_styled_table(
                 ck_attr = f' data-ck="{_esc(ck)}"' if has_chart else ""
                 inner = f'<span class="sym-hover">{txt}</span>' if has_chart else txt
                 tds.append(f'<td class="{cls_sym}" data-val="{sv}"{ck_attr}{style_attr}>{inner}</td>')
+            elif col == "Tradingview Scrip":
+                tv_clean = str(raw_v or "").strip().rstrip(",").strip()
+                tv_attr = f' data-tv="{_esc(tv_clean)}"' if tv_clean else ""
+                tds.append(
+                    f'<td class="td-tv" data-val="{sv}"{tv_attr} '
+                    f'title="Right-click for TradingView options"{style_attr}>{txt}</td>'
+                )
             elif col in num_cols:
                 tds.append(f'<td class="td-num" data-val="{sv}"{style_attr}>{txt}</td>')
             else:
@@ -1550,6 +1557,51 @@ def _render_styled_table(
   }}
   #hc-svg-box {{ padding: 2px 4px 4px 4px; }}
   #hc-svg-box svg {{ display: block; width: 100%; height: auto; }}
+  table.jt tbody td.td-tv {{ cursor: context-menu; }}
+  #tv-ctx-menu {{
+    position: fixed;
+    display: none;
+    z-index: 10050;
+    min-width: 196px;
+    background: {hc_bg};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-radius: 8px;
+    box-shadow: {"0 14px 36px rgba(0,0,0,0.55)" if is_dark else "0 12px 32px rgba(15,23,42,0.18)"};
+    padding: 5px;
+    font-size: 12px;
+  }}
+  #tv-ctx-menu .ctx-hdr {{
+    padding: 4px 8px 6px;
+    margin-bottom: 3px;
+    border-bottom: 1px solid {t['border']};
+    font-weight: 800;
+    font-size: 11px;
+    opacity: 0.8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  #tv-ctx-menu a, #tv-ctx-menu button {{
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: {t['text']};
+    text-decoration: none;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }}
+  #tv-ctx-menu a:hover, #tv-ctx-menu button:hover {{
+    background: {"rgba(56,189,248,0.18)" if is_dark else "rgba(37,99,235,0.10)"};
+  }}
 </style>
 </head>
 <body>
@@ -1559,6 +1611,7 @@ def _render_styled_table(
     <tbody>{"".join(body_rows)}</tbody>
   </table>
 </div>
+<div id="tv-ctx-menu"></div>
 <div id="copy-toast"></div>
 <div id="hc-tip">
   <div class="hc-hdr">
@@ -2057,7 +2110,68 @@ def _render_styled_table(
     if (!td.contains(e.relatedTarget)) hideTip();
   }});
   const wrapEl = document.querySelector(".wrap");
-  if (wrapEl) wrapEl.addEventListener("scroll", hideTip, {{ passive: true }});
+  if (wrapEl) wrapEl.addEventListener("scroll", function() {{ hideTip(); hideCtxMenu(); }}, {{ passive: true }});
+
+  const SCAN_TF = {json.dumps(str(sf.get("scan_tf", "15")))};
+  const ctxMenu = document.getElementById("tv-ctx-menu");
+  function hideCtxMenu() {{
+    if (ctxMenu) ctxMenu.style.display = "none";
+  }}
+  function openTvCtxMenu(tvRaw, x, y) {{
+    const sym = String(tvRaw || "").trim().replace(/,+$/, "").trim();
+    if (!sym || !ctxMenu) return;
+    hideTip();
+    const chartUrl = "https://in.tradingview.com/chart/?symbol=" + encodeURIComponent(sym) + "&interval=" + encodeURIComponent(SCAN_TF);
+    ctxMenu.innerHTML =
+      '<div class="ctx-hdr">' + escXml(sym) + '</div>' +
+      '<a href="' + chartUrl + '" target="_blank" rel="noopener noreferrer" data-ctx-close="1">📈 Open Chart (' + escXml(SCAN_TF) + ')</a>' +
+      '<button type="button" data-ctx-copy="' + escXml(sym) + '">📋 Copy Ticker</button>';
+    ctxMenu.style.display = "block";
+    const mw = ctxMenu.offsetWidth || 205;
+    const mh = ctxMenu.offsetHeight || 115;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = x + 4;
+    let top = y + 4;
+    if (left + mw > vw - 6) left = Math.max(6, x - mw - 4);
+    if (top + mh > vh - 6) top = Math.max(6, y - mh - 4);
+    ctxMenu.style.left = Math.round(left) + "px";
+    ctxMenu.style.top = Math.round(top) + "px";
+  }}
+  tbody.addEventListener("contextmenu", function(e) {{
+    const td = e.target.closest("td.td-tv");
+    if (!td) return;
+    const tvSym = td.getAttribute("data-tv") || td.textContent;
+    if (!tvSym || tvSym.trim() === "—" || tvSym.trim() === "N/A") return;
+    e.preventDefault();
+    e.stopPropagation();
+    openTvCtxMenu(tvSym, e.clientX, e.clientY);
+  }});
+  if (ctxMenu) {{
+    ctxMenu.addEventListener("click", function(e) {{
+      const copyBtn = e.target.closest("[data-ctx-copy]");
+      if (copyBtn) {{
+        const txt = copyBtn.getAttribute("data-ctx-copy") || "";
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        try {{ document.execCommand("copy"); showToast("Copied " + txt); }} catch (_) {{}}
+        document.body.removeChild(ta);
+        hideCtxMenu();
+        return;
+      }}
+      if (e.target.closest("[data-ctx-close]")) {{
+        setTimeout(hideCtxMenu, 30);
+      }}
+    }});
+  }}
+  document.addEventListener("mousedown", function(e) {{
+    if (ctxMenu && !ctxMenu.contains(e.target)) hideCtxMenu();
+  }});
 
   function showToast(msg) {{
     toast.textContent = msg;
@@ -2154,7 +2268,7 @@ def _render_styled_table(
   document.addEventListener("keydown", function(e) {{
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {{
       if (anchorPos && focusPos) {{ e.preventDefault(); copySelectedToClipboard(null); }}
-    }} else if (e.key === "Escape") {{ clearSelection(); hideTip(); }}
+    }} else if (e.key === "Escape") {{ clearSelection(); hideTip(); hideCtxMenu(); }}
   }});
   document.addEventListener("copy", function(e) {{
     if (anchorPos && focusPos) copySelectedToClipboard(e);
