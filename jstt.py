@@ -444,7 +444,11 @@ def analyze_symbol_from_candles(
     htf_len_base: int = DEFAULT_HTF_LEN_BASE,
     htf_use_dynamic: bool = DEFAULT_HTF_USE_DYNAMIC,
     htf_manual_tf: str = DEFAULT_HTF_MANUAL_TF,
+    smma_fast_len: int = SMMA_FAST_LEN,
+    smma_slow_len: int = SMMA_SLOW_LEN,
     live_ltp: Optional[float] = None,
+    chart_max_bars: int = 0,
+    chart_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run full JSTT Scanner v7.0 engine across an ordered OHLCV candle DataFrame."""
     df = _normalize_candles(df_candles)
@@ -476,9 +480,9 @@ def analyze_symbol_from_candles(
     jstt_strength = compute_rsi(ma_price, int(rsi_period))
     jstt_meter = compute_ma(jstt_strength, int(ma_rsi_period), ma_rsi_type)
 
-    # JSTT Cloud (SMMA fast 11, SMMA slow 21)
-    smma_fast = compute_rma(c_arr, SMMA_FAST_LEN)
-    smma_slow = compute_rma(c_arr, SMMA_SLOW_LEN)
+    # JSTT Cloud (SMMA fast, SMMA slow)
+    smma_fast = compute_rma(c_arr, max(1, int(smma_fast_len)))
+    smma_slow = compute_rma(c_arr, max(1, int(smma_slow_len)))
 
     # HTFSMA (noZigZag dynamic/manual HTF SMA)
     htf_candles, target_htf = compute_htfsma_length(
@@ -653,6 +657,41 @@ def analyze_symbol_from_candles(
 
     ref_ms = max(last_ts_ms, now_ms) if is_live_session else last_ts_ms
     sm_recent = is_recent_sm_timestamp(sm_time_ms, ref_ms, safe_bd)
+
+    if chart_out is not None and chart_max_bars > 0:
+        tf_norm = normalize_tf_key(scan_tf)
+        tf_lbl = f"{tf_norm}m" if tf_norm.isdigit() else tf_norm
+        htf_norm = normalize_tf_key(target_htf) if target_htf else ""
+        htf_lbl = f"{htf_norm}m" if htf_norm.isdigit() else htf_norm
+        start_i = max(0, n - int(chart_max_bars))
+
+        def _r2(v: float) -> Optional[float]:
+            return None if np.isnan(v) else round(float(v), 2)
+
+        chart_out.clear()
+        chart_out.update({
+            "tf": tf_lbl,
+            "tf_s": int(timeframe_in_seconds(scan_tf)),
+            "htf": htf_lbl,
+            "htf_len": int(htf_candles) if htf_candles is not None else 0,
+            "sf_len": max(1, int(smma_fast_len)),
+            "ss_len": max(1, int(smma_slow_len)),
+            "bars": [
+                [
+                    int(ts_list[j].timestamp() * 1000),
+                    round(float(o_arr[j]), 2),
+                    round(float(h_arr[j]), 2),
+                    round(float(l_arr[j]), 2),
+                    round(float(c_arr[j]), 2),
+                    _r2(smma_fast[j]),
+                    _r2(smma_slow[j]),
+                    _r2(htfsma_arr[j]),
+                    _r2(jstt_strength[j]),
+                    _r2(jstt_meter[j]),
+                ]
+                for j in range(start_i, n)
+            ],
+        })
 
     return {
         "Symbol": symbol,

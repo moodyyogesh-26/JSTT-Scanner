@@ -372,8 +372,10 @@ def download_nse_json() -> Tuple[bool, str]:
 
     with gzip.GzipFile(fileobj=io.BytesIO(response.content)) as gz:
         data = json.load(gz)
-    with open(NSE_JSON_PATH, "w", encoding="utf-8") as f:
+    tmp_path = f"{NSE_JSON_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f)
+    os.replace(tmp_path, NSE_JSON_PATH)
     save_meta("NSE_JSON", get_ist_now().strftime("%Y-%m-%d"))
     st.cache_data.clear()
     return True, "Successfully updated NSE.json!"
@@ -468,6 +470,7 @@ def resolve_stock_instruments(symbols: List[str], eq_df: pd.DataFrame) -> List[D
                 "exchange": "NSE",
                 "upstox_key": str(matched_row["instrument_key"]),
                 "definedge_key": f"NSE|{matched_row['exchange_token']}",
+                "aliceblue_key": f"NSE|{matched_row['exchange_token']}",
                 "exchange_token": str(matched_row["exchange_token"]),
             })
             seen.add(sym_u)
@@ -499,6 +502,7 @@ def resolve_index_instruments(idx_df: pd.DataFrame) -> List[Dict[str, str]]:
                 "exchange": "NSE",
                 "upstox_key": str(matched_row["instrument_key"]),
                 "definedge_key": f"NSE|{matched_row['exchange_token']}",
+                "aliceblue_key": f"NSE::index|{matched_row['exchange_token']}",
                 "exchange_token": str(matched_row["exchange_token"]),
             })
     return resolved
@@ -524,6 +528,7 @@ def resolve_benchmark_instrument(idx_df: pd.DataFrame) -> Optional[Dict[str, str
                 "exchange": "NSE",
                 "upstox_key": str(row["instrument_key"]),
                 "definedge_key": f"NSE|{row['exchange_token']}",
+                "aliceblue_key": f"NSE::index|{row['exchange_token']}",
                 "exchange_token": str(row["exchange_token"]),
             }
     return None
@@ -547,8 +552,9 @@ def _select_prior_period(grp: pd.DataFrame, mode: str) -> pd.DataFrame:
 def extract_cm_ohlc_from_bhavcopy(cm_file: str, bo_mode: str = "PD") -> Dict[str, Dict[str, float]]:
     if not cm_file or not os.path.exists(cm_file):
         return {}
+    want_cm_cols = {"TckrSymb", "SctySrs", "TradDt", "OpnPric", "HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "LastPric", "TtlTradgVol"}
     try:
-        df = pd.read_csv(cm_file)
+        df = pd.read_csv(cm_file, usecols=lambda c: c in want_cm_cols)
     except Exception:
         return {}
 
@@ -605,8 +611,12 @@ def process_fo_bhavcopy(
     bo_mode: str = "PD",
 ) -> Tuple[pd.DataFrame, Optional[pd.Timestamp], List]:
     """Select near/next month ATM CE & PE contracts from NSE UDiFF F&O Bhavcopy + NSE.json."""
+    want_fo_cols = {
+        "FinInstrmTp", "TckrSymb", "XpryDt", "ClsPric", "OpnPric",
+        "StrkPric", "OptnTp", "HghPric", "LwPric", "LastPric", "TradDt", "PrvsClsgPric",
+    }
     try:
-        df_bhav = pd.read_csv(bhav_file)
+        df_bhav = pd.read_csv(bhav_file, usecols=lambda c: c in want_fo_cols)
         required_cols = [
             "FinInstrmTp", "TckrSymb", "XpryDt", "ClsPric",
             "StrkPric", "OptnTp", "HghPric", "LwPric", "LastPric",
@@ -623,7 +633,7 @@ def process_fo_bhavcopy(
         df_selection = df_bhav
         if strike_bhav_file and os.path.exists(strike_bhav_file):
             try:
-                df_strike = pd.read_csv(strike_bhav_file)
+                df_strike = pd.read_csv(strike_bhav_file, usecols=lambda c: c in want_fo_cols)
                 if all(col in df_strike.columns for col in ["FinInstrmTp", "TckrSymb", "XpryDt", "ClsPric", "StrkPric", "OptnTp"]):
                     df_selection = df_strike
             except Exception:
@@ -751,6 +761,7 @@ def process_fo_bhavcopy(
             "lot_size": "Lot Size",
         })
         final_df["definedge_key"] = "NFO|" + final_df["exchange_token"].astype(str)
+        final_df["aliceblue_key"] = "NFO|" + final_df["exchange_token"].astype(str)
         if "Lot Size" not in final_df.columns:
             final_df["Lot Size"] = 0
         else:

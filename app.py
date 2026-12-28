@@ -9,10 +9,13 @@ Indices, and ATM Options.
 from __future__ import annotations
 
 import base64
+import html as html_lib
+import json
 import os
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import pandas as pd
@@ -21,6 +24,8 @@ import streamlit as st
 from broker_api import (
     fetch_candles_batch,
     fetch_ltp,
+    get_aliceblue_login_url,
+    login_aliceblue_get_session,
     login_definedge_step1,
     login_definedge_step2,
 )
@@ -36,6 +41,8 @@ from jstt import (
     MA_TYPE_OPTIONS,
     PERIOD_OPTIONS,
     SCAN_TF_OPTIONS,
+    SMMA_FAST_LEN,
+    SMMA_SLOW_LEN,
     SORT_OPTIONS,
     STOCK_GROUPS,
     analyze_symbol_from_candles,
@@ -96,10 +103,10 @@ THEMES = {
         "mode_text": "#1e40af",
         "dte_bg": "#dbeafe",
         "dte_text": "#1d4ed8",
-        "green_bg": "rgba(16, 185, 129, 0.22)",
-        "red_bg": "rgba(239, 68, 68, 0.22)",
+        "green_bg": "rgba(16, 185, 129, 0.12)",
+        "red_bg": "rgba(239, 68, 68, 0.12)",
         "gray_bg": "rgba(148, 163, 184, 0.20)",
-        "yellow_bg": "rgba(250, 204, 21, 0.45)",
+        "yellow_bg": "rgba(250, 204, 21, 0.24)",
         "purple_bg": "rgba(168, 85, 247, 0.30)",
         "kpi_green": "#059669",
         "kpi_red": "#dc2626",
@@ -127,10 +134,10 @@ THEMES = {
         "mode_text": "#93c5fd",
         "dte_bg": "#1e3a8a",
         "dte_text": "#bfdbfe",
-        "green_bg": "rgba(16, 185, 129, 0.30)",
-        "red_bg": "rgba(239, 68, 68, 0.30)",
+        "green_bg": "rgba(16, 185, 129, 0.18)",
+        "red_bg": "rgba(239, 68, 68, 0.18)",
         "gray_bg": "rgba(148, 163, 184, 0.22)",
-        "yellow_bg": "rgba(250, 204, 21, 0.38)",
+        "yellow_bg": "rgba(250, 204, 21, 0.24)",
         "purple_bg": "rgba(168, 85, 247, 0.36)",
         "kpi_green": "#34d399",
         "kpi_red": "#f87171",
@@ -162,6 +169,32 @@ def _load_logo_b64() -> str:
 
 def inject_theme_css(theme_mode: str) -> None:
     t = THEMES.get(theme_mode, THEMES["light"])
+    ready_badge_svg = (
+        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E"
+        "%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E"
+        "%3Cstop offset='0%25' stop-color='%2334d399'/%3E%3Cstop offset='100%25' stop-color='%23059669'/%3E"
+        "%3C/linearGradient%3E%3C/defs%3E"
+        "%3Cpath fill='url(%23g)' d='M23 12l-2.44-2.79.34-3.69-3.61-.82-1.89-3.2L12 2.96 8.6 1.5 "
+        "6.71 4.69 3.1 5.5l.34 3.7L1 12l2.44 2.79-.34 3.7 3.61.82 1.89 3.2L12 21.04l3.4 1.46 "
+        "1.89-3.2 3.61-.82-.34-3.69L23 12z'/%3E"
+        "%3Cpath fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' "
+        "stroke-linejoin='round' d='M8.6 12.3l2.3 2.3 4.8-5'/%3E%3C/svg%3E"
+    )
+    badge_selectors = []
+    if os.path.exists(FILES["FO_Bhavcopy"]):
+        badge_selectors.append(".st-key-chk_ctrl_options_uploads label p")
+    if os.path.exists(FILES["CM_Bhavcopy"]):
+        badge_selectors.append(".st-key-chk_ctrl_spot_uploads label p")
+    ready_badge_css = ""
+    if badge_selectors:
+        p_sel = ", ".join(badge_selectors)
+        after_sel = ", ".join(f"{s}::after" for s in badge_selectors)
+        ready_badge_css = (
+            f"{p_sel} {{ display: inline-flex !important; align-items: center !important; gap: 7px !important; }}\n"
+            f"{after_sel} {{ content: ''; display: inline-block; width: 18px; height: 18px; flex-shrink: 0; "
+            f"background-image: url(\"{ready_badge_svg}\"); background-size: contain; background-repeat: no-repeat; "
+            f"filter: drop-shadow(0 1px 4px rgba(16, 185, 129, 0.45)); }}"
+        )
     st.markdown(f"""
 <style>
     hr {{ margin-top: 0.45em !important; margin-bottom: 0.45em !important; }}
@@ -204,7 +237,7 @@ def inject_theme_css(theme_mode: str) -> None:
         opacity: 0 !important;
         pointer-events: none !important;
     }}
-    @media (min-width: 992px) {{
+    @media (min-width: 700px) {{
         body:not(:has(#js-filter-toggle-cb:checked)):has(.st-key-right_filter_sidebar) .block-container {{
             padding-right: 345px !important;
         }}
@@ -516,6 +549,7 @@ def inject_theme_css(theme_mode: str) -> None:
         border-color: {t['mode_border']};
         color: {t['mode_text']};
     }}
+    {ready_badge_css}
 </style>
 """, unsafe_allow_html=True)
 
@@ -572,7 +606,7 @@ def render_header(
         f'<div class="js-brand">{logo_html}'
         f'<div>'
         f'<div class="js-title">JSTT Scanner</div>'
-        f'<div class="js-subtitle">Multi-Asset JSTT Scanner v7.0 · Strength Meter / JSTT Cloud / HTF CR / BO · Options · Spot &amp; Indices</div>'
+        f'<div class="js-subtitle">Catch the Shift Before the Move · Strength, Cloud &amp; Breakouts · Options · Spot &amp; Indices</div>'
         f'</div></div>'
         f'<div class="js-badges">{badges_html}</div>'
         f'</div>',
@@ -627,6 +661,27 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "htf_len_base": DEFAULT_HTF_LEN_BASE,
     "htf_use_dynamic": DEFAULT_HTF_USE_DYNAMIC,
     "htf_manual_tf": DEFAULT_HTF_MANUAL_TF,
+    "smma_fast_len": SMMA_FAST_LEN,
+    "smma_slow_len": SMMA_SLOW_LEN,
+    # Hover Chart Settings (chart look.txt + black/white candles + JSTT-SM pane)
+    "hc_enabled": True,
+    "hc_bars": 60,
+    "hc_width": 560,
+    "hc_cloud_opacity": 45,
+    "hc_show_cloud": True,
+    "hc_show_smma": False,
+    "hc_show_htfsma": True,
+    "hc_show_sm_pane": True,
+    "hc_show_eq": False,
+    "hc_show_timer": False,
+    "hc_show_price_line": True,
+    "hc_bull_color": "#ffffff",
+    "hc_bear_color": "#2e2e2e",
+    "hc_cloud_bull_color": "#97d5ff",
+    "hc_cloud_bear_color": "#f23645",
+    "hc_sf_color": "#089981",
+    "hc_ss_color": "#F23645",
+    "hc_htf_color": "#000000",
     # Options-only
     "layout": "↔️ Split",
     "min_strike": "1000",
@@ -641,6 +696,13 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
     """Docked right sidebar containing all JSTT Scanner v7.0 filters & columns."""
     if "js_filters" not in st.session_state:
         st.session_state["js_filters"] = dict(DEFAULT_FILTERS)
+    if st.session_state.get("_hc_style_ver") != 3:
+        _hc_defaults = {k: v for k, v in DEFAULT_FILTERS.items() if k.startswith("hc_")}
+        st.session_state["js_filters"].update(_hc_defaults)
+        for _k in list(st.session_state.keys()):
+            if _k.startswith("jsw_hc_"):
+                st.session_state.pop(_k, None)
+        st.session_state["_hc_style_ver"] = 3
     sf = st.session_state["js_filters"]
 
     with st.container(key="right_filter_sidebar"):
@@ -711,6 +773,21 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             )
         else:
             group_sel = sf.get("group_sel", "High Alpha 1")
+        if not show_options_controls:
+            lt1, lt2 = st.columns([1.25, 0.95], vertical_alignment="center")
+            filter_ltp_on = lt1.checkbox("LTP Abv", value=bool(sf["filter_ltp_on"]), key="jsw_flt_ltp")
+            _ltp_default = f"{float(sf['filter_ltp_val']):g}"
+            _ltp_raw = lt2.text_input(
+                "Min LTP", value=_ltp_default,
+                label_visibility="collapsed", key="jsw_ltp_val_txt",
+            ).strip()
+            try:
+                filter_ltp_val = float(_ltp_raw) if _ltp_raw else 0.0
+            except ValueError:
+                filter_ltp_val = float(sf["filter_ltp_val"])
+        else:
+            filter_ltp_on = bool(sf["filter_ltp_on"])
+            filter_ltp_val = float(sf["filter_ltp_val"])
         c1, c2 = st.columns(2)
         scan_tf = c1.selectbox(
             "Scan TF",
@@ -731,13 +808,16 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             index=PERIOD_OPTIONS.index(sf["bo_period"]) if sf["bo_period"] in PERIOD_OPTIONS else 0,
             key="jsw_bo_p",
         )
-        c_size_pct_val = b2.number_input(
+        _csz_raw = b2.text_input(
             "Candle Size (%)",
-            min_value=0.0, max_value=20.0, value=float(sf["c_size_pct_val"]),
-            step=0.01, format="%.2f",
+            value=f"{float(sf['c_size_pct_val']):g}",
             help="Minimum candle body (%) to trigger BO column breakout.",
-            key="jsw_bo_sz",
-        )
+            key="jsw_bo_sz_txt",
+        ).strip()
+        try:
+            c_size_pct_val = max(0.0, min(20.0, float(_csz_raw))) if _csz_raw else 0.0
+        except ValueError:
+            c_size_pct_val = float(sf["c_size_pct_val"])
         bd1, bd2 = st.columns(2)
         back_days = bd1.number_input(
             "SM Back Days",
@@ -765,16 +845,6 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             help="Filter table rows by JSTT Cloud position (Up, Down, Zone, Inside) or Cloud color (Green / Red).",
             key="jsw_cloud_flt",
         )
-        if not show_options_controls:
-            lt1, lt2 = st.columns([1.0, 1.1], vertical_alignment="center")
-            filter_ltp_on = lt1.checkbox("LTP Abv", value=bool(sf["filter_ltp_on"]), key="jsw_flt_ltp")
-            filter_ltp_val = lt2.number_input(
-                "Min LTP", value=float(sf["filter_ltp_val"]), step=50.0,
-                label_visibility="collapsed", key="jsw_ltp_val",
-            )
-        else:
-            filter_ltp_on = bool(sf["filter_ltp_on"])
-            filter_ltp_val = float(sf["filter_ltp_val"])
 
         hl_meter = st.checkbox(
             "Meter Line Highlight (Purple b/w)",
@@ -783,8 +853,16 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             key="jsw_hl_meter",
         )
         m1, m2 = st.columns(2)
-        meter_lower = m1.number_input("Meter Min", value=float(sf["meter_lower"]), step=1.0, key="jsw_m_low")
-        meter_upper = m2.number_input("Meter Max", value=float(sf["meter_upper"]), step=1.0, key="jsw_m_high")
+        _m_low_raw = m1.text_input("Meter Min", value=f"{float(sf['meter_lower']):g}", key="jsw_m_low_txt").strip()
+        _m_high_raw = m2.text_input("Meter Max", value=f"{float(sf['meter_upper']):g}", key="jsw_m_high_txt").strip()
+        try:
+            meter_lower = float(_m_low_raw) if _m_low_raw else 0.0
+        except ValueError:
+            meter_lower = float(sf["meter_lower"])
+        try:
+            meter_upper = float(_m_high_raw) if _m_high_raw else 100.0
+        except ValueError:
+            meter_upper = float(sf["meter_upper"])
 
         show_time_hl = st.checkbox(
             "SM Time Range (HHMM)",
@@ -803,8 +881,16 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             key="jsw_flt_ext",
         )
         ex1, ex2 = st.columns(2)
-        filter_extremes1 = ex1.number_input("Abv", min_value=0, max_value=100, value=int(sf["filter_extremes1"]), step=1, key="jsw_ext1")
-        filter_extremes2 = ex2.number_input("Blw", min_value=0, max_value=100, value=int(sf["filter_extremes2"]), step=1, key="jsw_ext2")
+        _ext1_raw = ex1.text_input("Abv", value=str(int(sf["filter_extremes1"])), key="jsw_ext1_txt").strip()
+        _ext2_raw = ex2.text_input("Blw", value=str(int(sf["filter_extremes2"])), key="jsw_ext2_txt").strip()
+        try:
+            filter_extremes1 = max(0, min(100, int(float(_ext1_raw)))) if _ext1_raw else 80
+        except ValueError:
+            filter_extremes1 = int(sf["filter_extremes1"])
+        try:
+            filter_extremes2 = max(0, min(100, int(float(_ext2_raw)))) if _ext2_raw else 20
+        except ValueError:
+            filter_extremes2 = int(sf["filter_extremes2"])
 
         st.markdown("---")
         st.caption("Table Display")
@@ -834,16 +920,11 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             key="jsw_fill",
         )
 
-        if show_options_controls:
-            st.caption("F&O Scrip Columns")
-            sc1, sc2, sc3 = st.columns(3)
-            chk_tv = sc1.checkbox("TV", value=bool(sf["chk_tv"]), key="jsw_tv")
-            chk_tp = sc2.checkbox("TP", value=bool(sf["chk_tp"]), key="jsw_tp")
-            chk_broker = sc3.checkbox("Broker", value=bool(sf["chk_broker"]), key="jsw_broker")
-        else:
-            chk_tv = bool(sf["chk_tv"])
-            chk_tp = bool(sf["chk_tp"])
-            chk_broker = bool(sf["chk_broker"])
+        st.caption("Scrip Columns")
+        sc1, sc2, sc3 = st.columns(3)
+        chk_tv = sc1.checkbox("TV", value=bool(sf["chk_tv"]), key="jsw_tv")
+        chk_tp = sc2.checkbox("TP", value=bool(sf["chk_tp"]), key="jsw_tp")
+        chk_broker = sc3.checkbox("Broker", value=bool(sf["chk_broker"]), key="jsw_broker")
 
         with st.expander("Engine Settings (Pine Constants)", expanded=False):
             ep1, ep2 = st.columns(2)
@@ -852,6 +933,9 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             mp1, mp2 = st.columns(2)
             ma_rsi_period = mp1.number_input("Meter MA Len", min_value=2, max_value=100, value=int(sf["ma_rsi_period"]), key="jsw_mrsi_p")
             ma_rsi_type = mp2.selectbox("Meter MA", options=MA_TYPE_OPTIONS, index=MA_TYPE_OPTIONS.index(sf["ma_rsi_type"]), key="jsw_mrsi_t")
+            sm1, sm2 = st.columns(2)
+            smma_fast_len = sm1.number_input("SMMA Fast", min_value=1, max_value=200, value=int(sf.get("smma_fast_len", SMMA_FAST_LEN)), key="jsw_smma_f")
+            smma_slow_len = sm2.number_input("SMMA Slow", min_value=1, max_value=200, value=int(sf.get("smma_slow_len", SMMA_SLOW_LEN)), key="jsw_smma_s")
             ht1, ht2 = st.columns(2)
             htf_len_base = ht1.number_input("HTF Base Len", min_value=1, max_value=200, value=int(sf["htf_len_base"]), key="jsw_htf_len")
             htf_use_dynamic = ht2.checkbox("Dynamic HTF", value=bool(sf["htf_use_dynamic"]), key="jsw_htf_dyn")
@@ -862,6 +946,54 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
                 disabled=htf_use_dynamic,
                 key="jsw_htf_man",
             )
+
+        with st.expander("Hover Chart Settings", expanded=False):
+            hc_enabled = st.checkbox(
+                "Enable Symbol Hover Chart",
+                value=bool(sf.get("hc_enabled", True)),
+                key="jsw_hc_on",
+            )
+            hc_bars = st.slider(
+                "Candles Shown",
+                min_value=15, max_value=120,
+                value=max(15, min(120, int(sf.get("hc_bars", 60)))),
+                step=5,
+                key="jsw_hc_bars",
+            )
+            hc_cloud_opacity = st.slider(
+                "SMMA Cloud Opacity (%)",
+                min_value=0, max_value=85,
+                value=int(sf.get("hc_cloud_opacity", 45)),
+                step=5,
+                key="jsw_hc_cop",
+            )
+            hc_width = st.slider(
+                "Chart Width (px)",
+                min_value=360, max_value=760,
+                value=max(360, min(760, int(sf.get("hc_width", 560)))),
+                step=10,
+                key="jsw_hc_w",
+            )
+            htg1, htg2 = st.columns(2)
+            hc_show_cloud = htg1.checkbox("Show Cloud", value=bool(sf.get("hc_show_cloud", True)), key="jsw_hc_cld")
+            hc_show_sm_pane = htg2.checkbox("Show SM Pane", value=bool(sf.get("hc_show_sm_pane", True)), key="jsw_hc_smp")
+            htg3, htg4 = st.columns(2)
+            hc_show_htfsma = htg3.checkbox("Show HTFSMA", value=bool(sf.get("hc_show_htfsma", True)), key="jsw_hc_htf")
+            hc_show_smma = htg4.checkbox("SMMA Edges", value=bool(sf.get("hc_show_smma", False)), key="jsw_hc_smma")
+            htg5, htg6 = st.columns(2)
+            hc_show_price_line = htg5.checkbox("Price Line", value=bool(sf.get("hc_show_price_line", True)), key="jsw_hc_pl")
+            hc_show_eq = htg6.checkbox("Show EQ Line", value=bool(sf.get("hc_show_eq", False)), key="jsw_hc_eq")
+            hc_show_timer = st.checkbox("Show Bar Timer", value=bool(sf.get("hc_show_timer", False)), key="jsw_hc_tmr")
+            hcp1, hcp2 = st.columns(2)
+            hc_bull_color = hcp1.color_picker("Up Candle", value=str(sf.get("hc_bull_color", "#ffffff")), key="jsw_hc_cbull")
+            hc_bear_color = hcp2.color_picker("Down Candle", value=str(sf.get("hc_bear_color", "#2e2e2e")), key="jsw_hc_cbear")
+            hcc1, hcc2 = st.columns(2)
+            hc_cloud_bull_color = hcc1.color_picker("Cloud Bull", value=str(sf.get("hc_cloud_bull_color", "#97d5ff")), key="jsw_hc_ccldb")
+            hc_cloud_bear_color = hcc2.color_picker("Cloud Bear", value=str(sf.get("hc_cloud_bear_color", "#f23645")), key="jsw_hc_ccldr")
+            hcp3, hcp4 = st.columns(2)
+            hc_sf_color = hcp3.color_picker("SMMA Fast", value=str(sf.get("hc_sf_color", "#089981")), key="jsw_hc_csf")
+            hc_ss_color = hcp4.color_picker("SMMA Slow", value=str(sf.get("hc_ss_color", "#F23645")), key="jsw_hc_css")
+            hc_htf_color = st.color_picker("HTFSMA Line", value=str(sf.get("hc_htf_color", "#000000")), key="jsw_hc_chtf")
 
         st.session_state["js_filters"] = {
             "search": search,
@@ -902,6 +1034,26 @@ def render_filter_sidebar(show_options_controls: bool = False) -> Dict[str, Any]
             "htf_len_base": int(htf_len_base),
             "htf_use_dynamic": bool(htf_use_dynamic),
             "htf_manual_tf": htf_manual_tf,
+            "smma_fast_len": int(smma_fast_len),
+            "smma_slow_len": int(smma_slow_len),
+            "hc_enabled": bool(hc_enabled),
+            "hc_bars": int(hc_bars),
+            "hc_width": int(hc_width),
+            "hc_cloud_opacity": int(hc_cloud_opacity),
+            "hc_show_cloud": bool(hc_show_cloud),
+            "hc_show_smma": bool(hc_show_smma),
+            "hc_show_htfsma": bool(hc_show_htfsma),
+            "hc_show_sm_pane": bool(hc_show_sm_pane),
+            "hc_show_eq": bool(hc_show_eq),
+            "hc_show_timer": bool(hc_show_timer),
+            "hc_show_price_line": bool(hc_show_price_line),
+            "hc_bull_color": str(hc_bull_color),
+            "hc_bear_color": str(hc_bear_color),
+            "hc_cloud_bull_color": str(hc_cloud_bull_color),
+            "hc_cloud_bear_color": str(hc_cloud_bear_color),
+            "hc_sf_color": str(hc_sf_color),
+            "hc_ss_color": str(hc_ss_color),
+            "hc_htf_color": str(hc_htf_color),
             "layout": layout_view,
             "min_strike": min_strike,
             "max_lot": max_lot,
@@ -1022,20 +1174,24 @@ def _build_display_frame(df_raw: pd.DataFrame, sf: Dict[str, Any], include_fo_co
     if sf["show_bo"]:
         disp[bo_col] = df["BO"]
 
-    if include_fo_cols:
-        if sf["chk_tv"] and "Tradingview Scrip" in df.columns:
-            disp["Tradingview Scrip"] = df["Tradingview Scrip"]
-        if sf["chk_tp"] and "Trade Point Scrip" in df.columns:
-            disp["Trade Point Scrip"] = df["Trade Point Scrip"]
-        if sf["chk_broker"] and "Broker Scrip" in df.columns:
-            disp["Broker Scrip"] = df["Broker Scrip"]
+    if sf["chk_tv"] and "Tradingview Scrip" in df.columns:
+        disp["Tradingview Scrip"] = df["Tradingview Scrip"]
+    if sf["chk_tp"] and "Trade Point Scrip" in df.columns:
+        disp["Trade Point Scrip"] = df["Trade Point Scrip"]
+    if sf["chk_broker"] and "Broker Scrip" in df.columns:
+        disp["Broker Scrip"] = df["Broker Scrip"]
 
     col_map = {"sm_col": sm_col, "cr_col": cr_col, "bo_col": bo_col}
     return disp, df, col_map
 
 
 def _render_styled_table(
-    title: str, df_raw: pd.DataFrame, sf: Dict[str, Any], key_prefix: str, include_fo_cols: bool = False
+    title: str,
+    df_raw: pd.DataFrame,
+    sf: Dict[str, Any],
+    key_prefix: str,
+    include_fo_cols: bool = False,
+    charts_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> None:
     disp, meta_df, col_map = _build_display_frame(df_raw, sf, include_fo_cols=include_fo_cols)
     ts = get_ist_now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -1095,18 +1251,14 @@ def _render_styled_table(
         if "% CHG" in data.columns:
             pct_vals = meta_df["% CHG"].to_numpy(dtype=float)
             styles["% CHG"] = np.where(
-                is_rec, bg_yellow,
-                np.where(pct_vals > 0, bg_green, np.where(pct_vals < 0, bg_red, "")),
+                pct_vals > 0, bg_green, np.where(pct_vals < 0, bg_red, ""),
             )
 
         if "METER LINE" in data.columns:
             mv = pd.to_numeric(meta_df["Meter"], errors="coerce").to_numpy(dtype=float)
             valid_mv = ~np.isnan(mv)
             in_band = valid_mv & hl_meter & (mv >= m_low) & (mv <= m_high)
-            styles["METER LINE"] = np.where(
-                in_band, bg_purple,
-                np.where(valid_mv & is_rec, bg_yellow, ""),
-            )
+            styles["METER LINE"] = np.where(in_band, bg_purple, "")
 
         if "JSTT CLOUD" in data.columns:
             c_dir = meta_df["cloud_dir"].to_numpy(dtype=int)
@@ -1117,16 +1269,17 @@ def _render_styled_table(
         if sm_col in data.columns:
             if fill_all:
                 sm_state = meta_df["sm_state"].to_numpy(dtype=int)
-                styles[sm_col] = np.where(
+                base_sm = np.where(
                     sm_state == 1, bg_green, np.where(sm_state == -1, bg_red, "")
                 )
             else:
                 sm_has = data[sm_col].astype(str).to_numpy() != ""
                 sm_dir = meta_df["sm_dir"].to_numpy(dtype=int)
-                styles[sm_col] = np.where(
+                base_sm = np.where(
                     sm_has & (sm_dir == 1), bg_green,
                     np.where(sm_has & (sm_dir == -1), bg_red, ""),
                 )
+            styles[sm_col] = np.where(is_rec, bg_yellow, base_sm)
 
         if cr_col in data.columns:
             cr_has = data[cr_col].astype(str).to_numpy() != ""
@@ -1146,20 +1299,897 @@ def _render_styled_table(
 
         return styles
 
-    fmt: Dict[str, str] = {"LTP": "{:.2f}", "% CHG": "{:+.2f}%", "METER LINE": "{:.2f}"}
-    if "StrikePrice" in disp.columns:
-        fmt["StrikePrice"] = "{:.2f}"
-    if "Lot Size" in disp.columns:
-        fmt["Lot Size"] = "{:d}"
+    def _esc(val: Any) -> str:
+        return html_lib.escape("" if val is None else str(val))
 
-    height = min(900, max(180, 38 + len(disp) * 35))
-    st.dataframe(
-        disp.style.set_properties(**{"font-weight": "600", "text-align": "center"})
-        .apply(_style_fn, axis=None)
-        .format(fmt, na_rep="N/A"),
-        width="stretch",
-        height=height,
-    )
+    t = THEME
+    cols = list(disp.columns)
+    num_cols = {c for c in ("StrikePrice", "Lot Size", "LTP", "% CHG", "METER LINE") if c in cols}
+    style_df = _style_fn(disp)
+    disp_records = disp.to_dict("records")
+    style_records = style_df.to_dict("records")
+    sr_indices = disp.index.tolist()
+
+    def _fmt_cell(col: str, val: Any) -> str:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return "N/A" if col in ("LTP", "% CHG", "METER LINE") else ""
+        if col in ("LTP", "METER LINE", "StrikePrice"):
+            return f"{float(val):.2f}"
+        if col == "% CHG":
+            return f"{float(val):+.2f}%"
+        if col == "Lot Size":
+            return f"{int(val)}"
+        return str(val)
+
+    def _sort_val(col: str, val: Any) -> Any:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return ""
+        if col in num_cols:
+            return float(val)
+        return str(val)
+
+    thead_cells = ['<th data-col="0" data-type="num">Sr.</th>']
+    for ci, col in enumerate(cols, start=1):
+        dtype = "num" if col in num_cols else "str"
+        align_cls = " col-sym" if col == "Symbol" else ""
+        thead_cells.append(f'<th data-col="{ci}" data-type="{dtype}" class="{align_cls}">{_esc(col)}</th>')
+
+    def _hex_to_rgba(hx: str, alpha: float) -> str:
+        s = str(hx or "").strip().lstrip("#")
+        if len(s) == 3:
+            s = "".join(ch * 2 for ch in s)
+        if len(s) != 6:
+            return f"rgba(8, 153, 129, {alpha:.2f})"
+        try:
+            r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+            return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+        except ValueError:
+            return f"rgba(8, 153, 129, {alpha:.2f})"
+
+    hc_enabled = bool(sf.get("hc_enabled", True))
+    hc_bars_n = max(15, min(120, int(sf.get("hc_bars", 60))))
+    hc_width_px = max(360, min(760, int(sf.get("hc_width", 560))))
+    hc_cloud_alpha = max(0.0, min(0.85, float(sf.get("hc_cloud_opacity", 45)) / 100.0))
+    hc_show_cloud = bool(sf.get("hc_show_cloud", True))
+    hc_show_smma = bool(sf.get("hc_show_smma", False))
+    hc_show_htfsma = bool(sf.get("hc_show_htfsma", True))
+    hc_show_sm_pane = bool(sf.get("hc_show_sm_pane", True))
+    hc_show_eq = bool(sf.get("hc_show_eq", False))
+    hc_show_timer = bool(sf.get("hc_show_timer", False))
+    hc_show_price_line = bool(sf.get("hc_show_price_line", True))
+
+    body_rows: List[str] = []
+    hover_charts: Dict[str, Dict[str, Any]] = {}
+    meta_records = meta_df.to_dict("records")
+    for sr_idx, row_vals, st_row, m_row in zip(sr_indices, disp_records, style_records, meta_records):
+        ck = str(m_row.get("_chart_key", "") or m_row.get("Symbol", "") or "")
+        if hc_enabled and charts_map and ck and ck in charts_map and charts_map[ck].get("bars"):
+            c_raw = charts_map[ck]
+            disp_sym = str(m_row.get("Symbol", ""))
+            if include_fo_cols and m_row.get("OptionType") and m_row.get("StrikePrice") is not None:
+                sp_v = float(m_row["StrikePrice"])
+                sp_s = f"{int(sp_v)}" if sp_v.is_integer() else f"{sp_v:g}"
+                disp_sym = f"{disp_sym} {sp_s} {m_row['OptionType']}"
+            ltp_v = m_row.get("LTP", np.nan)
+            pct_v = m_row.get("% CHG", np.nan)
+            hover_charts[ck] = {
+                "sym": disp_sym,
+                "ltp": None if (ltp_v is None or (isinstance(ltp_v, float) and np.isnan(ltp_v))) else round(float(ltp_v), 2),
+                "pct": None if (pct_v is None or (isinstance(pct_v, float) and np.isnan(pct_v))) else round(float(pct_v), 2),
+                "sig": str(m_row.get("JSTT Cloud", "N/A")),
+                "cdir": int(m_row.get("cloud_dir", 0) or 0),
+                "tf": c_raw["tf"],
+                "tf_s": c_raw["tf_s"],
+                "htf": c_raw.get("htf", ""),
+                "htf_len": c_raw.get("htf_len", 0),
+                "sf_len": c_raw.get("sf_len", 11),
+                "ss_len": c_raw.get("ss_len", 21),
+                "bars": c_raw["bars"][-hc_bars_n:],
+            }
+        has_chart = ck in hover_charts
+
+        tds = [f'<td class="td-sr" data-val="{sr_idx}">{sr_idx}</td>']
+        for col in cols:
+            raw_v = row_vals[col]
+            txt = _esc(_fmt_cell(col, raw_v))
+            st_css = st_row[col]
+            sv = _esc(_sort_val(col, raw_v))
+            style_attr = f' style="{st_css}"' if st_css else ""
+            if col == "Symbol":
+                cls_sym = "td-sym has-chart" if has_chart else "td-sym"
+                ck_attr = f' data-ck="{_esc(ck)}"' if has_chart else ""
+                inner = f'<span class="sym-hover">{txt}</span>' if has_chart else txt
+                tds.append(f'<td class="{cls_sym}" data-val="{sv}"{ck_attr}{style_attr}>{inner}</td>')
+            elif col in num_cols:
+                tds.append(f'<td class="td-num" data-val="{sv}"{style_attr}>{txt}</td>')
+            else:
+                tds.append(f'<td data-val="{sv}"{style_attr}>{txt}</td>')
+        body_rows.append("<tr>" + "".join(tds) + "</tr>")
+
+    is_dark = (THEME_MODE == "dark")
+    hdr_bg = "#1e293b" if is_dark else "#f8fafc"
+    row_hover = "rgba(148,163,184,0.12)" if is_dark else "rgba(15,23,42,0.04)"
+    sel_bg = "rgba(56, 189, 248, 0.24)" if is_dark else "rgba(37, 99, 235, 0.16)"
+    anchor_col = "#38bdf8" if is_dark else "#2563eb"
+    toast_bg = "#0ea5e9" if is_dark else "#1d4ed8"
+    min_tbl_h = (365 if hc_show_sm_pane else 310) if hover_charts else 240
+    min_if_h = (405 if hc_show_sm_pane else 355) if hover_charts else 285
+    tbl_max_h = min(760, max(min_tbl_h, 44 + len(disp) * 33))
+    iframe_h = min(800, max(min_if_h, 52 + len(disp) * 33))
+    charts_json = json.dumps(hover_charts, separators=(",", ":")).replace("</", "<\\/")
+
+    # Hover chart palette faithful to chart look.txt (B&W candles + #97d5ff/#f23645 cloud + JSTT-SM pane)
+    hc_bg = "#0f172a" if is_dark else "#ffffff"
+    hc_hdr_bg = "#1e293b" if is_dark else "#f8fafc"
+    hc_border = "#334155" if is_dark else "#cbd5e1"
+    hc_grid = "rgba(148,163,184,0.18)" if is_dark else "rgba(15,23,42,0.07)"
+    hc_axis = "#94a3b8" if is_dark else "#334155"
+    raw_bull = str(sf.get("hc_bull_color", "#ffffff"))
+    raw_bear = str(sf.get("hc_bear_color", "#2e2e2e"))
+    hc_bull_body = "#0f172a" if (is_dark and raw_bull.lower() in ("#ffffff", "#fff")) else raw_bull
+    hc_bear_body = "#e2e8f0" if (is_dark and raw_bear.lower() in ("#2e2e2e", "#000000", "#000")) else raw_bear
+    hc_candle_edge = "#cbd5e1" if is_dark else "#374151"
+    hc_eq_col = "#cbd5e1" if is_dark else "#000000"
+    raw_htf_col = str(sf.get("hc_htf_color", "#000000"))
+    hc_htf_col = "#f8fafc" if (is_dark and raw_htf_col.lower() in ("#000000", "#000")) else raw_htf_col
+    hc_sf_col = str(sf.get("hc_sf_color", "#089981"))
+    hc_ss_col = str(sf.get("hc_ss_color", "#F23645"))
+    hc_cbull_hex = str(sf.get("hc_cloud_bull_color", "#97d5ff"))
+    hc_cbear_hex = str(sf.get("hc_cloud_bear_color", "#f23645"))
+    hc_cloud_bull = _hex_to_rgba(hc_cbull_hex, hc_cloud_alpha)
+    hc_cloud_bear = _hex_to_rgba(hc_cbear_hex, max(0.0, hc_cloud_alpha - 0.06))
+
+    html_doc = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; padding: 0;
+    background: transparent;
+    color: {t['text']};
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 13px;
+  }}
+  .wrap {{
+    width: 100%;
+    max-height: {tbl_max_h}px;
+    overflow: auto;
+    border: 1px solid {t['border']};
+    border-radius: 10px;
+    background: {t['surface']};
+  }}
+  table.jt {{ width: 100%; border-collapse: collapse; table-layout: auto; }}
+  table.jt thead th {{
+    position: sticky; top: 0; z-index: 5;
+    background: {hdr_bg}; color: {t['text']};
+    font-weight: 700; font-size: 12px;
+    padding: 8px 10px;
+    border-bottom: 1px solid {t['border']};
+    border-right: 1px solid {t['border']};
+    text-align: center; white-space: nowrap;
+    cursor: pointer; user-select: none;
+  }}
+  table.jt thead th.col-sym {{ text-align: left; }}
+  table.jt thead th:last-child, table.jt tbody td:last-child {{ border-right: none; }}
+  table.jt tbody td {{
+    padding: 5px 8px;
+    border-bottom: 1px solid {t['border']};
+    border-right: 1px solid {t['border']};
+    text-align: center; font-weight: 600; font-size: 12.5px;
+    white-space: nowrap; height: 31px;
+    cursor: default; user-select: none; -webkit-user-select: none;
+  }}
+  table.jt tbody tr:last-child td {{ border-bottom: none; }}
+  table.jt tbody tr:hover td {{ box-shadow: inset 0 0 0 9999px {row_hover}; }}
+  table.jt tbody td.cell-sel {{ box-shadow: inset 0 0 0 9999px {sel_bg} !important; }}
+  table.jt tbody td.cell-anchor {{ outline: 2px solid {anchor_col}; outline-offset: -2px; }}
+  table.jt tbody td.td-sr {{ opacity: 0.6; font-size: 11.5px; width: 36px; font-variant-numeric: tabular-nums; }}
+  table.jt tbody td.td-num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  table.jt tbody td.td-sym {{ text-align: left; }}
+  table.jt tbody td.td-sym.has-chart {{ cursor: pointer; }}
+  .sym-hover {{
+    border-bottom: 1px dotted rgba(100,116,139,0.55);
+    padding-bottom: 1px;
+  }}
+  table.jt tbody td.td-sym.has-chart:hover .sym-hover {{
+    border-bottom-color: #089981;
+  }}
+  th.sort-asc::after {{ content: " ▲"; font-size: 10px; opacity: 0.7; }}
+  th.sort-desc::after {{ content: " ▼"; font-size: 10px; opacity: 0.7; }}
+  #copy-toast {{
+    position: fixed; bottom: 12px; right: 14px; z-index: 10000; display: none;
+    background: {toast_bg}; color: #fff; font-size: 11.5px; font-weight: 700;
+    padding: 5px 10px; border-radius: 6px; box-shadow: 0 6px 18px rgba(0,0,0,0.22);
+    pointer-events: none;
+  }}
+  #hc-tip {{
+    position: fixed; z-index: 9999; display: none; pointer-events: none;
+    width: min({hc_width_px}px, calc(100vw - 16px));
+    background: {hc_bg}; color: {t['text']};
+    border: 1px solid {hc_border}; border-radius: 10px;
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24), 0 2px 6px rgba(15, 23, 42, 0.12);
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  .hc-hdr {{
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 10px; background: {hc_hdr_bg};
+    border-bottom: 1px solid {hc_border};
+    font-size: 11.5px;
+  }}
+  .hc-title {{ display: flex; align-items: center; gap: 6px; min-width: 0; }}
+  .hc-sym {{ font-weight: 800; font-size: 12.5px; letter-spacing: 0.01em; white-space: nowrap; }}
+  .hc-tf {{
+    font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+    background: rgba(59,130,246,0.14); color: {('#60a5fa' if is_dark else '#1d4ed8')};
+    border: 1px solid rgba(59,130,246,0.28); white-space: nowrap;
+  }}
+  .hc-timer {{
+    font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums;
+    color: {hc_axis}; white-space: nowrap;
+  }}
+  .hc-right {{ display: flex; align-items: center; gap: 6px; white-space: nowrap; }}
+  .hc-ltp {{ font-weight: 800; font-size: 12px; font-variant-numeric: tabular-nums; }}
+  .hc-pct {{ font-weight: 700; font-size: 11px; font-variant-numeric: tabular-nums; }}
+  .hc-sig {{
+    font-size: 10px; font-weight: 800; padding: 1px 6px; border-radius: 5px;
+    white-space: nowrap;
+  }}
+  .hc-leg {{
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 3px 10px; font-size: 10px; color: {hc_axis};
+    border-bottom: 1px dashed {hc_grid}; flex-wrap: nowrap;
+  }}
+  .hc-leg-items {{ display: flex; align-items: center; gap: 8px; overflow: hidden; white-space: nowrap; }}
+  .hc-dot {{ display: inline-block; width: 8px; height: 2.5px; border-radius: 2px; vertical-align: middle; margin-right: 3px; }}
+  .hc-dot-eq {{ display: inline-block; width: 10px; height: 0; border-top: 1.5px dotted {hc_eq_col}; vertical-align: middle; margin-right: 3px; }}
+  .hc-cloud-pill {{
+    font-size: 9.5px; font-weight: 800; padding: 1px 6px; border-radius: 999px; white-space: nowrap;
+  }}
+  #hc-svg-box {{ padding: 2px 4px 4px 4px; }}
+  #hc-svg-box svg {{ display: block; width: 100%; height: auto; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <table class="jt" id="jtbl">
+    <thead><tr>{"".join(thead_cells)}</tr></thead>
+    <tbody>{"".join(body_rows)}</tbody>
+  </table>
+</div>
+<div id="copy-toast"></div>
+<div id="hc-tip">
+  <div class="hc-hdr">
+    <div class="hc-title">
+      <span class="hc-sym" id="hc-sym"></span>
+      <span class="hc-tf" id="hc-tf"></span>
+      <span class="hc-timer" id="hc-timer"></span>
+    </div>
+    <div class="hc-right">
+      <span class="hc-ltp" id="hc-ltp"></span>
+      <span class="hc-pct" id="hc-pct"></span>
+      <span class="hc-sig" id="hc-sig"></span>
+    </div>
+  </div>
+  <div class="hc-leg">
+    <div class="hc-leg-items" id="hc-leg-items"></div>
+    <span class="hc-cloud-pill" id="hc-cloud-pill"></span>
+  </div>
+  <div id="hc-svg-box"></div>
+</div>
+<script>
+(function() {{
+  const tbl = document.getElementById("jtbl");
+  const tbody = tbl.querySelector("tbody");
+  const toast = document.getElementById("copy-toast");
+  const CHARTS = {charts_json};
+  const HC = {{
+    grid: "{hc_grid}", axis: "{hc_axis}",
+    bullBody: "{hc_bull_body}", bearBody: "{hc_bear_body}",
+    edge: "{hc_candle_edge}", eq: "{hc_eq_col}", htf: "{hc_htf_col}",
+    cBull: "{hc_cloud_bull}", cBear: "{hc_cloud_bear}",
+    sf: "{hc_sf_col}", ss: "{hc_ss_col}",
+    showCloud: {"true" if hc_show_cloud else "false"},
+    showSmma: {"true" if hc_show_smma else "false"},
+    showHtf: {"true" if hc_show_htfsma else "false"},
+    showSmPane: {"true" if hc_show_sm_pane else "false"},
+    showEq: {"true" if hc_show_eq else "false"},
+    showTimer: {"true" if hc_show_timer else "false"},
+    showPriceLine: {"true" if hc_show_price_line else "false"},
+    dividerCol: "{hc_border}",
+    width: {hc_width_px},
+    bg: "{hc_bg}", dark: {"true" if is_dark else "false"}
+  }};
+  const tip = document.getElementById("hc-tip");
+  const tipSym = document.getElementById("hc-sym");
+  const tipTf = document.getElementById("hc-tf");
+  const tipTimer = document.getElementById("hc-timer");
+  const tipLtp = document.getElementById("hc-ltp");
+  const tipPct = document.getElementById("hc-pct");
+  const tipSig = document.getElementById("hc-sig");
+  const tipLeg = document.getElementById("hc-leg-items");
+  const tipCloudPill = document.getElementById("hc-cloud-pill");
+  const tipSvgBox = document.getElementById("hc-svg-box");
+  let activeCk = null, activeTd = null, timerInt = null;
+  let anchorPos = null, focusPos = null, isDragging = false, toastTimer = null;
+
+  function pad2(v) {{ return v < 10 ? "0" + v : "" + v; }}
+  function fmtIst(ms, includeDate) {{
+    const d = new Date(ms + 19800000);
+    const hm = pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes());
+    if (!includeDate) return hm;
+    return d.getUTCDate() + "/" + (d.getUTCMonth() + 1) + " " + hm;
+  }}
+  function fmtPrice(v) {{
+    if (v === null || v === undefined || isNaN(v)) return "—";
+    const av = Math.abs(v);
+    if (av >= 1000) return v.toFixed(1);
+    return v.toFixed(2);
+  }}
+  function fmtRem(tfS) {{
+    if (!tfS || tfS >= 86400) return "";
+    const nowMs = Date.now();
+    const ist = new Date(nowMs + 19800000);
+    const dow = ist.getUTCDay();
+    const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+    if (dow === 0 || dow === 6 || mins < 555 || mins >= 930) return "";
+    const sessionStartSec = 555 * 60;
+    const nowSec = mins * 60 + ist.getUTCSeconds();
+    const elapsed = Math.max(0, nowSec - sessionStartSec);
+    const rem = tfS - (elapsed % tfS);
+    const hh = Math.floor(rem / 3600);
+    const mm = Math.floor((rem % 3600) / 60);
+    const ss = Math.floor(rem % 60);
+    return "(" + (tfS >= 3600 ? (pad2(hh) + ":" + pad2(mm) + ":" + pad2(ss)) : (pad2(mm) + ":" + pad2(ss))) + ")";
+  }}
+  function escXml(s) {{
+    return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  }}
+  function hideTip() {{
+    tip.style.display = "none";
+    activeCk = null; activeTd = null;
+    if (timerInt) {{ clearInterval(timerInt); timerInt = null; }}
+  }}
+  function moveTip(x, y) {{
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const cw = tip.offsetWidth || 468, ch = tip.offsetHeight || 286;
+    let left = x + 16;
+    let top = y + 14;
+    if (left + cw > vw - 8) left = Math.max(8, x - cw - 14);
+    if (left + cw > vw - 8) left = Math.max(8, vw - cw - 8);
+    if (top + ch > vh - 8) top = Math.max(8, y - ch - 12);
+    if (top + ch > vh - 8) top = Math.max(8, vh - ch - 8);
+    if (top < 6) top = 6;
+    tip.style.left = Math.round(left) + "px";
+    tip.style.top = Math.round(top) + "px";
+  }}
+  function buildCloudPolys(bars, xAt, yAt) {{
+    const out = [];
+    for (let i = 0; i < bars.length - 1; i++) {{
+      const f1 = bars[i][5], s1 = bars[i][6];
+      const f2 = bars[i + 1][5], s2 = bars[i + 1][6];
+      if (f1 === null || s1 === null || f2 === null || s2 === null) continue;
+      const x1 = xAt(i), x2 = xAt(i + 1);
+      const d1 = f1 - s1, d2 = f2 - s2;
+      if ((d1 >= 0 && d2 >= 0) || (d1 <= 0 && d2 <= 0)) {{
+        const col = (d1 + d2 >= 0) ? HC.cBull : HC.cBear;
+        const pts = x1.toFixed(1)+","+yAt(f1).toFixed(1)+" "+x2.toFixed(1)+","+yAt(f2).toFixed(1)+" "+x2.toFixed(1)+","+yAt(s2).toFixed(1)+" "+x1.toFixed(1)+","+yAt(s1).toFixed(1);
+        out.push('<polygon points="' + pts + '" fill="' + col + '"/>');
+      }} else {{
+        const t = d1 / (d1 - d2);
+        const xc = x1 + t * (x2 - x1);
+        const yc = yAt(f1 + t * (f2 - f1));
+        const col1 = d1 >= 0 ? HC.cBull : HC.cBear;
+        const col2 = d2 >= 0 ? HC.cBull : HC.cBear;
+        out.push('<polygon points="'+x1.toFixed(1)+","+yAt(f1).toFixed(1)+" "+xc.toFixed(1)+","+yc.toFixed(1)+" "+x1.toFixed(1)+","+yAt(s1).toFixed(1)+'" fill="'+col1+'"/>');
+        out.push('<polygon points="'+xc.toFixed(1)+","+yc.toFixed(1)+" "+x2.toFixed(1)+","+yAt(f2).toFixed(1)+" "+x2.toFixed(1)+","+yAt(s2).toFixed(1)+'" fill="'+col2+'"/>');
+      }}
+    }}
+    return out.join("");
+  }}
+  function buildLinePath(bars, idx, xAt, yAt) {{
+    let d = "", pen = false;
+    for (let i = 0; i < bars.length; i++) {{
+      const v = bars[i][idx];
+      if (v === null || v === undefined || isNaN(v)) {{ pen = false; continue; }}
+      d += (pen ? "L" : "M") + xAt(i).toFixed(1) + "," + yAt(v).toFixed(1);
+      pen = true;
+    }}
+    return d;
+  }}
+  function resolvePills(pills, minY, maxY, gap) {{
+    pills.sort(function(a, b) {{ return a.y - b.y; }});
+    for (let i = 0; i < pills.length; i++) {{
+      if (pills[i].y < minY) pills[i].y = minY;
+      if (i > 0 && pills[i].y < pills[i - 1].y + gap) pills[i].y = pills[i - 1].y + gap;
+    }}
+    for (let i = pills.length - 1; i >= 0; i--) {{
+      if (pills[i].y > maxY) pills[i].y = maxY;
+      if (i < pills.length - 1 && pills[i].y > pills[i + 1].y - gap) pills[i].y = pills[i + 1].y - gap;
+    }}
+    return pills;
+  }}
+  function renderChart(data) {{
+    const bars = data.bars || [];
+    if (!bars.length) return;
+    tipSym.textContent = data.sym || "";
+    tipTf.textContent = data.tf || "";
+    tipTimer.textContent = "";
+    const last = bars[bars.length - 1];
+    tipLtp.textContent = data.ltp !== null ? fmtPrice(data.ltp) : fmtPrice(last[4]);
+    const pct = data.pct;
+    if (pct !== null && pct !== undefined) {{
+      tipPct.textContent = (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%";
+      tipPct.style.color = pct > 0 ? (HC.dark ? "#34d399" : "#059669") : (pct < 0 ? (HC.dark ? "#fb7185" : "#dc2626") : HC.axis);
+    }} else tipPct.textContent = "";
+    const sig = data.sig || "N/A";
+    tipSig.textContent = sig;
+    if (sig === "Up") {{ tipSig.style.background = "rgba(8,153,129,0.20)"; tipSig.style.color = HC.dark ? "#34d399" : "#047857"; }}
+    else if (sig === "Down") {{ tipSig.style.background = "rgba(242,54,69,0.20)"; tipSig.style.color = HC.dark ? "#fb7185" : "#b91c1c"; }}
+    else if (sig === "Zone") {{ tipSig.style.background = "rgba(59,130,246,0.18)"; tipSig.style.color = HC.dark ? "#60a5fa" : "#1d4ed8"; }}
+    else {{ tipSig.style.background = "rgba(148,163,184,0.20)"; tipSig.style.color = HC.axis; }}
+
+    const sfV = last[5], ssV = last[6], htV = last[7];
+    const sfLbl = "SMMA " + (data.sf_len || 11);
+    const ssLbl = "SMMA " + (data.ss_len || 21);
+    const htLbl = "HTF" + (data.htf ? " " + data.htf : "");
+    const legParts = [];
+    if (HC.showSmma || HC.showCloud) {{
+      legParts.push('<span><i class="hc-dot" style="background:' + HC.sf + '"></i>' + escXml(sfLbl) + ' <b>' + fmtPrice(sfV) + '</b></span>');
+      legParts.push('<span><i class="hc-dot" style="background:' + HC.ss + '"></i>' + escXml(ssLbl) + ' <b>' + fmtPrice(ssV) + '</b></span>');
+    }}
+    if (HC.showHtf) {{
+      legParts.push('<span><i class="hc-dot" style="background:' + HC.htf + '"></i>' + escXml(htLbl) + ' <b>' + fmtPrice(htV) + '</b></span>');
+    }}
+    if (HC.showEq) legParts.push('<span><i class="hc-dot-eq"></i>EQ</span>');
+    tipLeg.innerHTML = legParts.join("");
+
+    if (sfV !== null && ssV !== null) {{
+      const isBullCloud = sfV >= ssV;
+      tipCloudPill.textContent = isBullCloud ? "▲ Bull Cloud" : "▼ Bear Cloud";
+      tipCloudPill.style.background = isBullCloud ? HC.cBull : HC.cBear;
+      tipCloudPill.style.color = isBullCloud ? (HC.dark ? "#e0f2fe" : "#0369a1") : (HC.dark ? "#ffe4e6" : "#991b1b");
+    }} else {{
+      tipCloudPill.textContent = "Cloud N/A";
+      tipCloudPill.style.background = "rgba(148,163,184,0.18)";
+      tipCloudPill.style.color = HC.axis;
+    }}
+
+    const hasSmData = HC.showSmPane && bars.some(function(b) {{ return (b[8] !== null && b[8] !== undefined) || (b[9] !== null && b[9] !== undefined); }});
+    const W = HC.width || 560;
+    const pL = 6, pR = 60, pT = HC.showTimer ? 28 : 10;
+    const priceH = hasSmData ? 202 : 210;
+    const smTop = pT + priceH + 8;
+    const smH = hasSmData ? 78 : 0;
+    const xAxisH = 19;
+    const H = hasSmData ? (smTop + smH + xAxisH) : (pT + priceH + xAxisH);
+    const pw = W - pL - pR;
+    const priceBot = pT + priceH;
+
+    let yMin = Infinity, yMax = -Infinity;
+    let hiVal = -Infinity, loVal = Infinity;
+    for (let i = 0; i < bars.length; i++) {{
+      const b = bars[i];
+      if (b[2] > hiVal) hiVal = b[2];
+      if (b[3] < loVal) loVal = b[3];
+      if (b[2] > yMax) yMax = b[2];
+      if (b[3] < yMin) yMin = b[3];
+      for (let k = 5; k <= 7; k++) {{
+        if ((k === 7 && !HC.showHtf) || ((k === 5 || k === 6) && !HC.showSmma && !HC.showCloud)) continue;
+        if (b[k] !== null && b[k] !== undefined && !isNaN(b[k])) {{
+          if (b[k] > yMax) yMax = b[k];
+          if (b[k] < yMin) yMin = b[k];
+        }}
+      }}
+    }}
+    if (!isFinite(yMin) || !isFinite(yMax)) return;
+    if (yMax <= yMin) {{ yMax += 1; yMin -= 1; }}
+    const pad = (yMax - yMin) * 0.09;
+    yMin -= pad; yMax += pad;
+    const ySpan = yMax - yMin;
+
+    const n = bars.length;
+    const slotW = pw / Math.max(1, n);
+    const bodyW = Math.max(2.2, Math.min(18.0, slotW * 0.64));
+    const xAt = function(i) {{ return pL + (i + 0.5) * slotW; }};
+    const yAt = function(v) {{ return pT + (1 - (v - yMin) / ySpan) * priceH; }};
+
+    const parts = [];
+
+    // Day boundaries (shared dotted vertical separators across both panes, just like TradingView)
+    const dayStarts = [];
+    let prevDayKey = null;
+    for (let i = 0; i < n; i++) {{
+      const d = new Date(bars[i][0] + 19800000);
+      const dk = d.getUTCFullYear() + "-" + d.getUTCMonth() + "-" + d.getUTCDate();
+      if (prevDayKey !== null && dk !== prevDayKey) {{
+        dayStarts.push({{ idx: i, day: String(d.getUTCDate()) }});
+        const sx = (xAt(i) - slotW * 0.5).toFixed(1);
+        parts.push('<line x1="'+sx+'" y1="'+pT+'" x2="'+sx+'" y2="'+(H-xAxisH)+'" stroke="'+(HC.dark?"rgba(148,163,184,0.28)":"rgba(100,116,139,0.42)")+'" stroke-width="0.9" stroke-dasharray="1.5,2.5"/>');
+      }} else if (prevDayKey === null) {{
+        dayStarts.push({{ idx: i, day: String(d.getUTCDate()), first: true }});
+      }}
+      prevDayKey = dk;
+    }}
+
+    // Price pane horizontal gridlines & right Y-axis labels
+    const ticks = 4;
+    for (let ti = 0; ti <= ticks; ti++) {{
+      const val = yMin + (ti / ticks) * ySpan;
+      const yy = yAt(val).toFixed(1);
+      parts.push('<line x1="'+pL+'" y1="'+yy+'" x2="'+(W-pR)+'" y2="'+yy+'" stroke="'+HC.grid+'" stroke-width="0.9"/>');
+      parts.push('<text x="'+(W-pR+5)+'" y="'+(parseFloat(yy)+3.2).toFixed(1)+'" fill="'+HC.axis+'" font-size="9" font-variant-numeric="tabular-nums">'+fmtPrice(val)+'</text>');
+    }}
+
+    // 1. Silky SMMA 11/21 Cloud (#97d5ff bull / #f23645 bear from chart look.txt)
+    if (HC.showCloud) parts.push(buildCloudPolys(bars, xAt, yAt));
+
+    // 2. Optional centered TF + bar timer label
+    if (HC.showTimer) {{
+      const cxBlock = ((xAt(0) + xAt(n - 1)) / 2.0).toFixed(1);
+      const infoCol = HC.dark ? "#e2e8f0" : "#1a1a1a";
+      const remTxt = fmtRem(data.tf_s) || "(00:00:00)";
+      parts.push('<text id="hc-blk-tf" x="'+cxBlock+'" y="11" fill="'+infoCol+'" font-size="10.5" font-weight="700" text-anchor="middle">'+escXml(data.tf || "")+'</text>');
+      parts.push('<text id="hc-blk-rem" x="'+cxBlock+'" y="22" fill="'+infoCol+'" font-size="9.5" font-weight="600" text-anchor="middle" font-variant-numeric="tabular-nums">'+escXml(remTxt)+'</text>');
+    }}
+
+    // 3. Optional HTFSMA dotted line (exact chart look.txt: style = "Dotted")
+    if (HC.showHtf) {{
+      const htPath = buildLinePath(bars, 7, xAt, yAt);
+      if (htPath) {{
+        parts.push('<path d="'+htPath+'" fill="none" stroke="'+HC.htf+'" stroke-width="1.15" stroke-dasharray="1.5,2.2" stroke-linejoin="round"/>');
+      }}
+    }}
+
+    // 4. Black & White Candlesticks (Up = white fill w/ dark border, Down = black/dark fill)
+    for (let i = 0; i < n; i++) {{
+      const b = bars[i];
+      const o = b[1], h = b[2], l = b[3], c = b[4];
+      const bull = c >= o;
+      const cx = xAt(i);
+      const yH = yAt(h), yL = yAt(l);
+      const yTop = yAt(Math.max(o, c)), yBot = yAt(Math.min(o, c));
+      const bh = Math.max(1.2, yBot - yTop);
+      parts.push('<line x1="'+cx.toFixed(1)+'" y1="'+yH.toFixed(1)+'" x2="'+cx.toFixed(1)+'" y2="'+yL.toFixed(1)+'" stroke="'+HC.edge+'" stroke-width="0.95"/>');
+      parts.push('<rect x="'+(cx-bodyW/2).toFixed(1)+'" y="'+yTop.toFixed(1)+'" width="'+bodyW.toFixed(1)+'" height="'+bh.toFixed(1)+'" fill="'+(bull?HC.bullBody:HC.bearBody)+'" stroke="'+HC.edge+'" stroke-width="0.85"/>');
+    }}
+
+    // 5. Optional Horizontal step-dotted Equilibrium line
+    if (HC.showEq && n > 1) {{
+      for (let i = 0; i < n - 1; i++) {{
+        const eqY = yAt((bars[i][2] + bars[i][3]) / 2.0).toFixed(1);
+        const x1 = (xAt(i) + bodyW / 2.0).toFixed(1);
+        const x2 = (xAt(i + 1) - bodyW / 2.0).toFixed(1);
+        if (parseFloat(x2) > parseFloat(x1)) {{
+          parts.push('<line x1="'+x1+'" y1="'+eqY+'" x2="'+x2+'" y2="'+eqY+'" stroke="'+HC.eq+'" stroke-width="1.1" stroke-dasharray="1.3,2.2"/>');
+        }}
+      }}
+    }}
+
+    // 6. Optional dotted SMMA Fast/Slow edges (chart look.txt style = "Dotted")
+    if (HC.showSmma) {{
+      const sfPath = buildLinePath(bars, 5, xAt, yAt);
+      const ssPath = buildLinePath(bars, 6, xAt, yAt);
+      if (sfPath) parts.push('<path d="'+sfPath+'" fill="none" stroke="'+HC.sf+'" stroke-width="1.15" stroke-dasharray="1.4,2.2"/>');
+      if (ssPath) parts.push('<path d="'+ssPath+'" fill="none" stroke="'+HC.ss+'" stroke-width="1.15" stroke-dasharray="1.4,2.2"/>');
+    }}
+
+    // 7. Dotted High / Low / LTP reference lines & crisp right-axis pills (TradingView layout)
+    const lc = last[4];
+    const hiY = yAt(hiVal), loY = yAt(loVal), ly = yAt(lc);
+    if (isFinite(hiVal)) parts.push('<line x1="'+pL+'" y1="'+hiY.toFixed(1)+'" x2="'+(W-pR)+'" y2="'+hiY.toFixed(1)+'" stroke="rgba(148,163,184,0.45)" stroke-width="0.7" stroke-dasharray="1.5,2.5"/>');
+    if (isFinite(loVal)) parts.push('<line x1="'+pL+'" y1="'+loY.toFixed(1)+'" x2="'+(W-pR)+'" y2="'+loY.toFixed(1)+'" stroke="rgba(148,163,184,0.45)" stroke-width="0.7" stroke-dasharray="1.5,2.5"/>');
+    if (HC.showPriceLine) {{
+      parts.push('<line x1="'+pL+'" y1="'+ly.toFixed(1)+'" x2="'+(W-pR)+'" y2="'+ly.toFixed(1)+'" stroke="'+(HC.dark?"#f8fafc":"#111827")+'" stroke-width="0.9" stroke-dasharray="1.5,2"/>');
+    }}
+
+    const rPills = [];
+    if (isFinite(hiVal)) rPills.push({{ y: hiY, txt: fmtPrice(hiVal), bg: HC.dark?"#1e3a5f":"#dbeafe", fg: HC.dark?"#bfdbfe":"#1e3a8a", lbl: "High" }});
+    if (isFinite(loVal)) rPills.push({{ y: loY, txt: fmtPrice(loVal), bg: HC.dark?"#1e3a5f":"#dbeafe", fg: HC.dark?"#bfdbfe":"#1e3a8a", lbl: "Low" }});
+    if (HC.showHtf && htV !== null && htV !== undefined && !isNaN(htV)) rPills.push({{ y: yAt(htV), txt: fmtPrice(htV), bg: "#334155", fg: "#ffffff" }});
+    if ((HC.showSmma || HC.showCloud) && ssV !== null && ssV !== undefined && !isNaN(ssV)) rPills.push({{ y: yAt(ssV), txt: fmtPrice(ssV), bg: HC.ss, fg: "#ffffff" }});
+    if ((HC.showSmma || HC.showCloud) && sfV !== null && sfV !== undefined && !isNaN(sfV)) rPills.push({{ y: yAt(sfV), txt: fmtPrice(sfV), bg: HC.sf, fg: "#ffffff" }});
+    if (HC.showPriceLine) rPills.push({{ y: ly, txt: fmtPrice(lc), bg: HC.dark?"#f8fafc":"#000000", fg: HC.dark?"#0f172a":"#ffffff", top: true }});
+    resolvePills(rPills, pT + 6, priceBot - 6, 12.5);
+    // Draw non-top pills first, then LTP black pill on top
+    rPills.forEach(function(pl) {{
+      if (pl.lbl) {{
+        parts.push('<rect x="'+(W-pR-24)+'" y="'+(pl.y-5.8).toFixed(1)+'" width="23" height="11.6" rx="2" fill="'+pl.bg+'"/>');
+        parts.push('<text x="'+(W-pR-12.5)+'" y="'+(pl.y+3.0).toFixed(1)+'" fill="'+pl.fg+'" font-size="7.5" font-weight="700" text-anchor="middle">'+pl.lbl+'</text>');
+      }}
+      parts.push('<rect x="'+(W-pR+1)+'" y="'+(pl.y-6.2).toFixed(1)+'" width="'+(pR-3)+'" height="12.4" rx="2.5" fill="'+pl.bg+'"/>');
+      parts.push('<text x="'+(W-pR+4.5)+'" y="'+(pl.y+3.1).toFixed(1)+'" fill="'+pl.fg+'" font-size="8.6" font-weight="700" font-variant-numeric="tabular-nums">'+pl.txt+'</text>');
+    }});
+
+    // 8. Bottom Pane: JSTT-SM Oscillator (exact port of chart look.txt!)
+    if (hasSmData) {{
+      const smBot = smTop + smH;
+      // Crisp divider line between price pane and SM pane
+      parts.push('<line x1="0" y1="'+(priceBot+4)+'" x2="'+W+'" y2="'+(priceBot+4)+'" stroke="'+HC.dividerCol+'" stroke-width="1"/>');
+
+      let smMin = 15, smMax = 85;
+      for (let i = 0; i < n; i++) {{
+        const sv = bars[i][8], mv = bars[i][9];
+        if (sv !== null && sv !== undefined && !isNaN(sv)) {{ if (sv < smMin) smMin = sv; if (sv > smMax) smMax = sv; }}
+        if (mv !== null && mv !== undefined && !isNaN(mv)) {{ if (mv < smMin) smMin = mv; if (mv > smMax) smMax = mv; }}
+      }}
+      smMin = Math.max(0, Math.floor(smMin - 4));
+      smMax = Math.min(100, Math.ceil(smMax + 4));
+      const smSpan = Math.max(10, smMax - smMin);
+      const ySm = function(v) {{ return smTop + 4 + (1 - (v - smMin) / smSpan) * (smH - 8); }};
+
+      // Alternating green/red regime background shading (trend = Strength vs Meter)
+      let bgState = 0;
+      let segStart = 0;
+      const smBgBull = HC.dark ? "rgba(16,185,129,0.12)" : "rgba(34,197,94,0.09)";
+      const smBgBear = HC.dark ? "rgba(244,63,94,0.12)" : "rgba(239,68,68,0.09)";
+      for (let i = 0; i < n; i++) {{
+        const sv = bars[i][8], mv = bars[i][9];
+        let nextState = bgState;
+        if (i > 0 && sv !== null && mv !== null && bars[i-1][8] !== null && bars[i-1][9] !== null) {{
+          if (sv > mv && bars[i-1][8] <= bars[i-1][9]) nextState = 1;
+          else if (sv < mv && bars[i-1][8] >= bars[i-1][9]) nextState = -1;
+        }} else if (bgState === 0 && sv !== null && mv !== null) {{
+          nextState = sv >= mv ? 1 : -1;
+        }}
+        if (nextState !== bgState && bgState !== 0) {{
+          const bx1 = Math.max(pL, xAt(segStart) - slotW * 0.5);
+          const bx2 = xAt(i) - slotW * 0.5;
+          parts.push('<rect x="'+bx1.toFixed(1)+'" y="'+smTop+'" width="'+Math.max(1, bx2-bx1).toFixed(1)+'" height="'+smH+'" fill="'+(bgState===1?smBgBull:smBgBear)+'"/>');
+          segStart = i;
+        }}
+        bgState = nextState;
+      }}
+      if (bgState !== 0) {{
+        const bx1 = Math.max(pL, xAt(segStart) - slotW * 0.5);
+        const bx2 = W - pR;
+        parts.push('<rect x="'+bx1.toFixed(1)+'" y="'+smTop+'" width="'+Math.max(1, bx2-bx1).toFixed(1)+'" height="'+smH+'" fill="'+(bgState===1?smBgBull:smBgBear)+'"/>');
+      }}
+
+      // Horizontal dashed levels: 80 (red), 50 (gray), 20 (green)
+      [{{v:80,c:"#ef4444"}},{{v:50,c:"#64748b"}},{{v:20,c:"#22c55e"}}].forEach(function(lv) {{
+        if (lv.v < smMin || lv.v > smMax) return;
+        const ly2 = ySm(lv.v).toFixed(1);
+        parts.push('<line x1="'+pL+'" y1="'+ly2+'" x2="'+(W-pR)+'" y2="'+ly2+'" stroke="'+lv.c+'" stroke-width="0.9" stroke-dasharray="3,3" opacity="0.85"/>');
+        parts.push('<text x="'+(W-pR+5)+'" y="'+(parseFloat(ly2)+3).toFixed(1)+'" fill="'+HC.axis+'" font-size="8.2" font-variant-numeric="tabular-nums">'+lv.v+'</text>');
+      }});
+
+      // Strength (blue #2962ff) and Meter (purple #9c27b0) lines
+      const strPath = buildLinePath(bars, 8, xAt, ySm);
+      const mtrPath = buildLinePath(bars, 9, xAt, ySm);
+      if (strPath) parts.push('<path d="'+strPath+'" fill="none" stroke="#2962ff" stroke-width="1.25" stroke-linejoin="round"/>');
+      if (mtrPath) parts.push('<path d="'+mtrPath+'" fill="none" stroke="#9c27b0" stroke-width="1.25" stroke-linejoin="round"/>');
+
+      // Top-left JSTT-SM readout
+      const lStr = last[8], lMtr = last[9];
+      parts.push(
+        '<text x="'+(pL+4)+'" y="'+(smTop+11)+'" font-size="8.8" font-weight="700" fill="'+HC.axis+'">JSTT-SM  ' +
+        '<tspan fill="#2962ff">'+(lStr!==null&&lStr!==undefined?lStr.toFixed(2):"—")+'</tspan>  ' +
+        '<tspan fill="#9c27b0">'+(lMtr!==null&&lMtr!==undefined?lMtr.toFixed(2):"—")+'</tspan></text>'
+      );
+
+      // Right-axis pills for Strength (blue) & Meter (purple)
+      const smPills = [];
+      if (lStr !== null && lStr !== undefined && !isNaN(lStr)) smPills.push({{ y: ySm(lStr), txt: lStr.toFixed(2), bg: "#2962ff", fg: "#ffffff" }});
+      if (lMtr !== null && lMtr !== undefined && !isNaN(lMtr)) smPills.push({{ y: ySm(lMtr), txt: lMtr.toFixed(2), bg: "#9c27b0", fg: "#ffffff" }});
+      resolvePills(smPills, smTop + 7, smBot - 7, 12.2);
+      smPills.forEach(function(pl) {{
+        parts.push('<rect x="'+(W-pR+1)+'" y="'+(pl.y-5.8).toFixed(1)+'" width="'+(pR-3)+'" height="11.6" rx="2.5" fill="'+pl.bg+'"/>');
+        parts.push('<text x="'+(W-pR+4.5)+'" y="'+(pl.y+3.0).toFixed(1)+'" fill="'+pl.fg+'" font-size="8.4" font-weight="700" font-variant-numeric="tabular-nums">'+pl.txt+'</text>');
+      }});
+    }}
+
+    // 9. Shared X-axis labels (day numbers at day boundaries + mid-day times, just like TradingView)
+    const multiDay = dayStarts.length > 1;
+    if (multiDay) {{
+      let lastXLabel = -999;
+      dayStarts.forEach(function(ds) {{
+        const xx = xAt(ds.idx);
+        if (xx - lastXLabel < 26) return;
+        parts.push('<text x="'+xx.toFixed(1)+'" y="'+(H-5)+'" fill="'+HC.axis+'" font-size="9" font-weight="700" text-anchor="middle">'+ds.day+'</text>');
+        lastXLabel = xx;
+      }});
+      // Subtle 12:00 labels where space permits
+      for (let i = 0; i < n; i++) {{
+        const d = new Date(bars[i][0] + 19800000);
+        if (d.getUTCHours() === 12 && d.getUTCMinutes() === 0) {{
+          const xx = xAt(i);
+          let clash = false;
+          for (let j = 0; j < dayStarts.length; j++) {{
+            if (Math.abs(xAt(dayStarts[j].idx) - xx) < 30) {{ clash = true; break; }}
+          }}
+          if (!clash) {{
+            parts.push('<text x="'+xx.toFixed(1)+'" y="'+(H-5)+'" fill="'+HC.axis+'" font-size="8.5" text-anchor="middle" opacity="0.8">12:00</text>');
+          }}
+        }}
+      }}
+    }} else {{
+      const step = Math.max(1, Math.floor((n - 1) / 4));
+      for (let xi = 0; xi < n; xi += step) {{
+        const anchor = xi === 0 ? "start" : (xi >= n - 1 ? "end" : "middle");
+        parts.push('<text x="'+xAt(xi).toFixed(1)+'" y="'+(H-5)+'" fill="'+HC.axis+'" font-size="8.8" text-anchor="'+anchor+'" font-variant-numeric="tabular-nums">'+fmtIst(bars[xi][0], false)+'</text>');
+      }}
+    }}
+
+    // Right axis vertical border line
+    parts.push('<line x1="'+(W-pR)+'" y1="0" x2="'+(W-pR)+'" y2="'+(H-xAxisH)+'" stroke="'+HC.dividerCol+'" stroke-width="0.9"/>');
+    parts.push('<line x1="0" y1="'+(H-xAxisH)+'" x2="'+W+'" y2="'+(H-xAxisH)+'" stroke="'+HC.dividerCol+'" stroke-width="0.9"/>');
+
+    tipSvgBox.innerHTML = '<svg viewBox="0 0 '+W+' '+H+'" xmlns="http://www.w3.org/2000/svg">' + parts.join("") + '</svg>';
+  }}
+  function showTipForTd(td, x, y) {{
+    const ck = td.getAttribute("data-ck");
+    if (!ck || !CHARTS[ck] || isDragging) return;
+    if (activeCk !== ck) {{
+      activeCk = ck; activeTd = td;
+      renderChart(CHARTS[ck]);
+      tip.style.display = "block";
+      if (timerInt) clearInterval(timerInt);
+      timerInt = setInterval(function() {{
+        if (!activeCk || !CHARTS[activeCk]) return;
+        const rem = fmtRem(CHARTS[activeCk].tf_s) || "(00:00:00)";
+        tipTimer.textContent = "";
+        const blkRem = document.getElementById("hc-blk-rem");
+        if (blkRem) blkRem.textContent = rem;
+      }}, 1000);
+    }}
+    moveTip(x, y);
+  }}
+  tbody.addEventListener("mouseover", function(e) {{
+    const td = e.target.closest("td.td-sym.has-chart");
+    if (!td) return;
+    showTipForTd(td, e.clientX, e.clientY);
+  }});
+  tbody.addEventListener("mousemove", function(e) {{
+    const td = e.target.closest("td.td-sym.has-chart");
+    if (!td) {{ if (activeCk) hideTip(); return; }}
+    if (tip.style.display === "block" && activeCk === td.getAttribute("data-ck")) moveTip(e.clientX, e.clientY);
+    else showTipForTd(td, e.clientX, e.clientY);
+  }});
+  tbody.addEventListener("mouseout", function(e) {{
+    const td = e.target.closest("td.td-sym.has-chart");
+    if (!td) return;
+    if (!td.contains(e.relatedTarget)) hideTip();
+  }});
+  const wrapEl = document.querySelector(".wrap");
+  if (wrapEl) wrapEl.addEventListener("scroll", hideTip, {{ passive: true }});
+
+  function showToast(msg) {{
+    toast.textContent = msg;
+    toast.style.display = "block";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() {{ toast.style.display = "none"; }}, 1200);
+  }}
+  function getCellPos(td) {{
+    if (!td || !td.parentElement) return null;
+    const rows = Array.from(tbody.querySelectorAll("tr"));
+    const r = rows.indexOf(td.parentElement), c = td.cellIndex;
+    return (r < 0 || c < 0) ? null : {{ r: r, c: c }};
+  }}
+  function clearSelection() {{
+    tbody.querySelectorAll("td.cell-sel, td.cell-anchor").forEach(function(el) {{
+      el.classList.remove("cell-sel", "cell-anchor");
+    }});
+    anchorPos = null; focusPos = null;
+  }}
+  function applySelection() {{
+    tbody.querySelectorAll("td.cell-sel, td.cell-anchor").forEach(function(el) {{
+      el.classList.remove("cell-sel", "cell-anchor");
+    }});
+    if (!anchorPos || !focusPos) return;
+    const r1 = Math.min(anchorPos.r, focusPos.r), r2 = Math.max(anchorPos.r, focusPos.r);
+    const c1 = Math.min(anchorPos.c, focusPos.c), c2 = Math.max(anchorPos.c, focusPos.c);
+    const rows = tbody.querySelectorAll("tr");
+    for (let r = r1; r <= r2; r++) {{
+      const tr = rows[r]; if (!tr) continue;
+      for (let c = c1; c <= c2; c++) {{
+        const cell = tr.children[c]; if (!cell) continue;
+        cell.classList.add("cell-sel");
+        if (r === anchorPos.r && c === anchorPos.c) cell.classList.add("cell-anchor");
+      }}
+    }}
+  }}
+  function getSelectedText() {{
+    if (!anchorPos || !focusPos) return {{ text: "", count: 0 }};
+    const r1 = Math.min(anchorPos.r, focusPos.r), r2 = Math.max(anchorPos.r, focusPos.r);
+    const c1 = Math.min(anchorPos.c, focusPos.c), c2 = Math.max(anchorPos.c, focusPos.c);
+    const rows = tbody.querySelectorAll("tr");
+    const lines = []; let count = 0;
+    for (let r = r1; r <= r2; r++) {{
+      const tr = rows[r]; if (!tr) continue;
+      const vals = [];
+      for (let c = c1; c <= c2; c++) {{
+        const cell = tr.children[c]; if (!cell) continue;
+        vals.push(cell.textContent.trim()); count++;
+      }}
+      lines.push(vals.join("\\t"));
+    }}
+    return {{ text: lines.join("\\n"), count: count }};
+  }}
+  function copySelectedToClipboard(ev) {{
+    const res = getSelectedText();
+    if (!res.count) return;
+    if (ev && ev.clipboardData) {{
+      ev.preventDefault(); ev.clipboardData.setData("text/plain", res.text);
+      showToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+      return;
+    }}
+    const ta = document.createElement("textarea");
+    ta.value = res.text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    ta.style.top = "0"; ta.style.left = "0";
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    let ok = false;
+    try {{ ok = document.execCommand("copy"); }} catch (_) {{ ok = false; }}
+    document.body.removeChild(ta);
+    if (!ok && navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(res.text).then(function() {{
+        showToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+      }}).catch(function() {{}});
+    }} else if (ok) {{
+      showToast("Copied " + res.count + (res.count === 1 ? " cell" : " cells"));
+    }}
+  }}
+  tbody.addEventListener("mousedown", function(e) {{
+    if (e.button !== 0) return;
+    hideTip();
+    const td = e.target.closest("td"); if (!td) return;
+    const pos = getCellPos(td); if (!pos) return;
+    e.preventDefault(); window.focus();
+    if (e.shiftKey && anchorPos) focusPos = pos;
+    else {{ anchorPos = pos; focusPos = pos; isDragging = true; }}
+    applySelection();
+  }});
+  tbody.addEventListener("mouseenter", function(e) {{
+    if (!isDragging || !anchorPos) return;
+    const td = e.target.closest("td"); if (!td) return;
+    const pos = getCellPos(td); if (!pos) return;
+    focusPos = pos; applySelection();
+  }}, true);
+  document.addEventListener("mouseup", function() {{ isDragging = false; }});
+  document.addEventListener("keydown", function(e) {{
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {{
+      if (anchorPos && focusPos) {{ e.preventDefault(); copySelectedToClipboard(null); }}
+    }} else if (e.key === "Escape") {{ clearSelection(); hideTip(); }}
+  }});
+  document.addEventListener("copy", function(e) {{
+    if (anchorPos && focusPos) copySelectedToClipboard(e);
+  }});
+  let sortCol = -1, sortAsc = false;
+  tbl.querySelectorAll("thead th").forEach(function(th) {{
+    th.addEventListener("click", function() {{
+      clearSelection();
+      const col = parseInt(th.getAttribute("data-col"), 10);
+      const isNum = th.getAttribute("data-type") === "num";
+      if (sortCol === col) sortAsc = !sortAsc;
+      else {{ sortCol = col; sortAsc = !isNum; }}
+      tbl.querySelectorAll("thead th").forEach(function(h) {{ h.classList.remove("sort-asc", "sort-desc"); }});
+      th.classList.add(sortAsc ? "sort-asc" : "sort-desc");
+      const rows = Array.from(tbody.querySelectorAll("tr"));
+      rows.sort(function(a, b) {{
+        const av = a.children[col].getAttribute("data-val") || "";
+        const bv = b.children[col].getAttribute("data-val") || "";
+        if (isNum) {{
+          const an = av === "" ? -Infinity : parseFloat(av);
+          const bn = bv === "" ? -Infinity : parseFloat(bv);
+          return sortAsc ? (an - bn) : (bn - an);
+        }}
+        return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+      }});
+      rows.forEach(function(r, idx) {{
+        r.children[0].textContent = String(idx + 1);
+        r.children[0].setAttribute("data-val", String(idx + 1));
+        tbody.appendChild(r);
+      }});
+    }});
+  }});
+}})();
+</script>
+</body>
+</html>"""
+
+    st.iframe(html_doc, width="stretch", height=iframe_h)
 
 
 def _render_kpis(df_raw: pd.DataFrame, sf: Dict[str, Any], scope_label: Optional[str] = None) -> None:
@@ -1275,6 +2305,8 @@ def _analyze_kwargs(sf: Dict[str, Any]) -> Dict[str, Any]:
         "htf_len_base": int(sf["htf_len_base"]),
         "htf_use_dynamic": bool(sf["htf_use_dynamic"]),
         "htf_manual_tf": str(sf["htf_manual_tf"]),
+        "smma_fast_len": int(sf.get("smma_fast_len", SMMA_FAST_LEN)),
+        "smma_slow_len": int(sf.get("smma_slow_len", SMMA_SLOW_LEN)),
     }
 
 
@@ -1335,6 +2367,8 @@ def _engine_params_sig(sf: Dict[str, Any]) -> Tuple[Any, ...]:
         int(sf["htf_len_base"]),
         bool(sf["htf_use_dynamic"]),
         str(sf["htf_manual_tf"]),
+        int(sf.get("smma_fast_len", SMMA_FAST_LEN)),
+        int(sf.get("smma_slow_len", SMMA_SLOW_LEN)),
     )
 
 
@@ -1371,6 +2405,20 @@ def _fetch_candles_with_progress(
         prog_bar.empty()
 
 
+def _key_field(provider: str) -> str:
+    if provider == "Upstox":
+        return "upstox_key"
+    if provider == "AliceBlue":
+        return "aliceblue_key"
+    return "definedge_key"
+
+
+def _parse_aliceblue_callback(pasted: str) -> Tuple[str, str]:
+    qs = parse_qs(urlparse(pasted).query)
+    low = {k.lower(): (v[0] if v else "") for k, v in qs.items()}
+    return low.get("authcode", "").strip(), low.get("userid", "").strip()
+
+
 def run_equity_index_scan(
     instruments: List[Dict[str, str]],
     sf: Dict[str, Any],
@@ -1386,7 +2434,7 @@ def run_equity_index_scan(
     if not instruments:
         return pd.DataFrame()
 
-    key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+    key_field = _key_field(api_provider)
     all_keys = [i[key_field] for i in instruments]
     max_bd = max(int(sf["back_days"]), int(sf["htf_back_days"]))
 
@@ -1477,14 +2525,17 @@ def run_equity_index_scan(
         ltp_ver,
         cm_ver,
         use_candles,
+        "120_sm",
     )
     res_sig_key = f"_scan_sig_{cache_label}"
     res_df_key = f"_scan_df_{cache_label}"
-    if (not fetch_live) and st.session_state.get(res_sig_key) == res_sig and res_df_key in st.session_state:
+    charts_store_key = f"_charts_{cache_label}"
+    if (not fetch_live) and st.session_state.get(res_sig_key) == res_sig and res_df_key in st.session_state and charts_store_key in st.session_state:
         return st.session_state[res_df_key]
 
     kwargs = _analyze_kwargs(sf)
     rows = []
+    charts_map: Dict[str, Dict[str, Any]] = {}
     for inst in instruments:
         sym = inst["symbol"]
         nse_sym = inst["nse_symbol"]
@@ -1492,12 +2543,17 @@ def run_equity_index_scan(
         df_c = candle_map.get(sym)
 
         if df_c is not None and not df_c.empty:
+            c_out: Dict[str, Any] = {}
             row = analyze_symbol_from_candles(
                 symbol=sym,
                 df_candles=df_c,
                 live_ltp=live_p if live_p > 0 else None,
+                chart_max_bars=120,
+                chart_out=c_out,
                 **kwargs,
             )
+            if c_out.get("bars"):
+                charts_map[sym] = c_out
         else:
             ohlc = cm_ohlc_map.get(nse_sym.upper()) or cm_ohlc_map.get(sym.upper())
             if ohlc:
@@ -1511,11 +2567,17 @@ def run_equity_index_scan(
                 )
             else:
                 row = {"Symbol": sym, "HasData": False}
+        row["_chart_key"] = sym
+        if cache_label == "stocks":
+            row["Tradingview Scrip"] = f"NSE:{sym},"
+            row["Trade Point Scrip"] = f"{sym}-EQ"
+            row["Broker Scrip"] = f"{sym} EQ"
         rows.append(row)
 
     out_df = pd.DataFrame(rows)
     st.session_state[res_sig_key] = res_sig
     st.session_state[res_df_key] = out_df
+    st.session_state[charts_store_key] = charts_map
     return out_df
 
 
@@ -1532,7 +2594,7 @@ def run_fo_jstt_scan(
     if df_fo.empty:
         return pd.DataFrame()
 
-    key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+    key_field = _key_field(api_provider)
     all_keys = df_fo[key_field].dropna().unique().tolist()
     max_bd = max(int(sf["back_days"]), int(sf["htf_back_days"]))
 
@@ -1600,6 +2662,7 @@ def run_fo_jstt_scan(
                 "symbol": k,
                 "upstox_key": rec["upstox_key"],
                 "definedge_key": rec["definedge_key"],
+                "aliceblue_key": rec.get("aliceblue_key", ""),
             })
         if insts:
             fetched_c = _fetch_candles_with_progress(
@@ -1623,12 +2686,14 @@ def run_fo_jstt_scan(
         fo_ltp_ver,
         _file_sig(FILES["FO_Bhavcopy"]),
         use_candles,
+        "120_sm",
     )
-    if (not fetch_live) and st.session_state.get("_fo_scan_sig") == fo_sig and "_fo_scan_df" in st.session_state:
+    if (not fetch_live) and st.session_state.get("_fo_scan_sig") == fo_sig and "_fo_scan_df" in st.session_state and "_fo_charts" in st.session_state:
         return st.session_state["_fo_scan_df"]
 
     kwargs = _analyze_kwargs(sf)
     rows = []
+    fo_charts_map: Dict[str, Dict[str, Any]] = {}
     for rec in df_fo.to_dict("records"):
         k = rec.get(key_field, "")
         live_p = float(ltp_map.get(k, 0.0) or 0.0)
@@ -1638,12 +2703,17 @@ def run_fo_jstt_scan(
         df_c = fo_candle_map.get(k)
 
         if df_c is not None and not df_c.empty:
+            c_out = {}
             res = analyze_symbol_from_candles(
                 symbol=str(rec["Symbol"]),
                 df_candles=df_c,
                 live_ltp=live_p if live_p > 0 else None,
+                chart_max_bars=120,
+                chart_out=c_out,
                 **kwargs,
             )
+            if k and c_out.get("bars"):
+                fo_charts_map[k] = c_out
         else:
             res = analyze_symbol_from_ohlc(
                 symbol=str(rec["Symbol"]),
@@ -1653,6 +2723,7 @@ def run_fo_jstt_scan(
                 bo_prev_l=float(rec.get("BO_PrevLow", np.nan)),
             )
 
+        res["_chart_key"] = k
         res["OptionType"] = rec["OptionType"]
         res["StrikePrice"] = float(rec["StrikePrice"])
         res["Lot Size"] = int(rec.get("Lot Size", 0) or 0)
@@ -1664,6 +2735,7 @@ def run_fo_jstt_scan(
     out_df = pd.DataFrame(rows)
     st.session_state["_fo_scan_sig"] = fo_sig
     st.session_state["_fo_scan_df"] = out_df
+    st.session_state["_fo_charts"] = fo_charts_map
     return out_df
 
 
@@ -1705,8 +2777,10 @@ def _render_manual_upload(target_key: str, label: str, widget_key: str, success_
             st.rerun()
 
 
-is_client_view = has_secret("UPSTOX_ACCESS_TOKEN") or (
-    has_secret("DEFINEDGE_API_TOKEN") and has_secret("DEFINEDGE_API_SECRET")
+is_client_view = (
+    has_secret("UPSTOX_ACCESS_TOKEN")
+    or (has_secret("DEFINEDGE_API_TOKEN") and has_secret("DEFINEDGE_API_SECRET"))
+    or (has_secret("ALICEBLUE_APP_CODE") and has_secret("ALICEBLUE_API_SECRET"))
 )
 
 if is_client_view:
@@ -1744,6 +2818,35 @@ if is_client_view:
                     st.session_state.pop("definedge_otp_token", None)
                     st.rerun()
             st.stop()
+    elif has_secret("ALICEBLUE_APP_CODE") and has_secret("ALICEBLUE_API_SECRET"):
+        api_provider = "AliceBlue"
+        ab_app = str(st.secrets["ALICEBLUE_APP_CODE"]).strip()
+        ab_sec = str(st.secrets["ALICEBLUE_API_SECRET"]).strip()
+        access_token = st.session_state.get("aliceblue_user_session", "")
+        ws_creds = {}
+        qp_low = {k.lower(): v for k, v in st.query_params.items()}
+        if not access_token and qp_low.get("authcode") and qp_low.get("userid"):
+            sess, msg = login_aliceblue_get_session(qp_low["userid"], qp_low["authcode"], ab_sec)
+            st.query_params.clear()
+            if sess:
+                st.session_state["aliceblue_user_session"] = sess["user_session"]
+                st.rerun()
+            else:
+                st.error(msg)
+        if not access_token:
+            render_header()
+            st.info("🔒 AliceBlue Authentication Required")
+            st.link_button("🔗 Login with AliceBlue", get_aliceblue_login_url(ab_app))
+            pasted = st.text_input("Or paste Redirect URL (if not redirected back here)", type="password").strip()
+            if pasted and st.button("Verify & Login"):
+                ac, uid = _parse_aliceblue_callback(pasted)
+                sess, msg = login_aliceblue_get_session(uid, ac, ab_sec)
+                if sess:
+                    st.session_state["aliceblue_user_session"] = sess["user_session"]
+                    st.rerun()
+                else:
+                    st.error(msg)
+            st.stop()
     else:
         api_provider = "Upstox"
         access_token = st.secrets.get("UPSTOX_ACCESS_TOKEN", "")
@@ -1757,8 +2860,13 @@ else:
     with st.sidebar:
         st.title("⚙️ Control Panel")
         creds = load_api_creds()
-        default_provider_idx = 1 if (creds.get("upstox_token") and not creds.get("definedge_session_key")) else 0
-        api_provider = st.radio("API Provider", ["Definedge", "Upstox"], index=default_provider_idx, horizontal=True)
+        if creds.get("aliceblue_session") and not (creds.get("definedge_session_key") or creds.get("upstox_token")):
+            default_provider_idx = 2
+        elif creds.get("upstox_token") and not creds.get("definedge_session_key"):
+            default_provider_idx = 1
+        else:
+            default_provider_idx = 0
+        api_provider = st.radio("API Provider", ["Definedge", "Upstox", "AliceBlue"], index=default_provider_idx, horizontal=True)
 
         if api_provider == "Upstox":
             saved_tok = creds.get("upstox_token", "")
@@ -1767,6 +2875,69 @@ else:
             if access_token != saved_tok:
                 creds["upstox_token"] = access_token
                 save_api_creds(creds)
+        elif api_provider == "AliceBlue":
+            ws_creds = {}
+            saved_ab_app = creds.get("aliceblue_app_code", "")
+            saved_ab_sec = creds.get("aliceblue_api_secret", "")
+            saved_ab_sess = creds.get("aliceblue_session", "")
+
+            ab_app = st.text_input("AliceBlue App Key", value=saved_ab_app, type="password").strip()
+            ab_sec = st.text_input("AliceBlue API Secret", value=saved_ab_sec, type="password").strip()
+
+            if ab_app != saved_ab_app or ab_sec != saved_ab_sec:
+                creds.update({
+                    "aliceblue_app_code": ab_app,
+                    "aliceblue_api_secret": ab_sec,
+                    "aliceblue_session": "",
+                })
+                save_api_creds(creds)
+                saved_ab_sess = ""
+
+            access_token = saved_ab_sess
+            qp_low = {k.lower(): v for k, v in st.query_params.items()}
+            if not access_token and ab_app and ab_sec and qp_low.get("authcode") and qp_low.get("userid"):
+                with st.spinner("Completing AliceBlue login..."):
+                    session_data, msg = login_aliceblue_get_session(qp_low["userid"], qp_low["authcode"], ab_sec)
+                st.query_params.clear()
+                if session_data:
+                    creds["aliceblue_session"] = session_data["user_session"]
+                    creds["aliceblue_user_id"] = session_data.get("client_id", qp_low["userid"])
+                    save_api_creds(creds)
+                    st.success("Connected to AliceBlue!")
+                    time.sleep(0.5)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+            if ab_app and ab_sec and not access_token:
+                st.link_button("🔗 Login with AliceBlue", get_aliceblue_login_url(ab_app), use_container_width=True)
+                pasted = st.text_input(
+                    "Redirect URL (only if not auto-redirected)",
+                    value="", type="password",
+                    placeholder="http://localhost:8501/?authCode=...&userId=...",
+                ).strip()
+                if pasted and st.button("Verify & Login", use_container_width=True):
+                    ac, uid = _parse_aliceblue_callback(pasted)
+                    if not (ac and uid):
+                        st.error("Paste the full redirect URL containing both authCode and userId.")
+                    else:
+                        with st.spinner("Verifying AliceBlue session..."):
+                            session_data, msg = login_aliceblue_get_session(uid, ac, ab_sec)
+                        if session_data:
+                            creds["aliceblue_session"] = session_data["user_session"]
+                            creds["aliceblue_user_id"] = session_data.get("client_id", uid)
+                            save_api_creds(creds)
+                            st.success("Connected to AliceBlue!")
+                            time.sleep(0.5)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+            elif access_token:
+                st.success("Connected to AliceBlue ✅")
+                if st.button("Logout of AliceBlue", use_container_width=True):
+                    creds["aliceblue_session"] = ""
+                    save_api_creds(creds)
+                    st.rerun()
         else:
             saved_dt = creds.get("definedge_token", "")
             saved_ds = creds.get("definedge_secret", "")
@@ -1861,81 +3032,95 @@ else:
             st.caption(f"📅 NSE.json: {meta['NSE_JSON']}")
 
         today_ist = get_ist_now().date()
+        saved_expiry_type = st.session_state.get("js_expiry_type_saved", "Current Month")
+        target_expiry_idx = 0 if saved_expiry_type == "Current Month" else 1
 
-        st.subheader("1. Equity (CM) Bhavcopy")
-        cm_d, cm_b = st.columns([1.3, 1.0])
-        cm_date = cm_d.date_input("CM Date", value=today_ist - timedelta(days=1), max_value=today_ist, key="cm_pick_date", label_visibility="collapsed")
-        if cm_b.button("📥 Fetch", key="fetch_cm_btn", use_container_width=True):
-            with st.spinner("Fetching NSE CM Bhavcopy..."):
-                found, raw, label = fetch_single_nse_bhavcopy(cm_date, segment="CM")
-            if raw:
-                os.makedirs("data", exist_ok=True)
-                with open(FILES["CM_Bhavcopy"], "wb") as f:
-                    f.write(raw)
-                save_meta("CM_Bhavcopy", label)
-                st.success(f"CM Bhavcopy loaded: {label}")
-                st.rerun()
-            else:
-                st.error("No CM Bhavcopy found.")
-        _render_manual_upload("CM_Bhavcopy", "Upload NSE CM Bhavcopy (CSV/ZIP)", "cm_up", "CM Bhavcopy", accept_multiple=True)
-        meta = load_meta()
-        if "CM_Bhavcopy" in meta and os.path.exists(FILES["CM_Bhavcopy"]):
-            st.caption(f"📅 CM Data: {meta['CM_Bhavcopy']}")
+        show_options_uploads = st.checkbox("Options", value=False, key="chk_ctrl_options_uploads")
+        if show_options_uploads:
+            st.subheader("1. Strike Selection (ATM)")
+            expiry_type = st.radio(
+                "Expiry",
+                ["Current Month", "Next Month"],
+                index=target_expiry_idx,
+                horizontal=True,
+                key="js_expiry_type",
+            )
+            st.session_state["js_expiry_type_saved"] = expiry_type
+            target_expiry_idx = 0 if expiry_type == "Current Month" else 1
 
-        st.subheader("2. Options Bhavcopy (F&O)")
-        expiry_type = st.radio("Expiry", ["Current Month", "Next Month"], index=0, horizontal=True)
-        target_expiry_idx = 0 if expiry_type == "Current Month" else 1
+            sc_d, sc_b = st.columns([1.3, 1.0])
+            strike_date = sc_d.date_input("Strike Date", value=today_ist - timedelta(days=1), max_value=today_ist, key="fo_strike_date", label_visibility="collapsed")
+            if sc_b.button("📥 Strike", key="fetch_strike_btn", use_container_width=True):
+                with st.spinner("Fetching Strike Selection..."):
+                    found, raw, label = fetch_single_nse_bhavcopy(strike_date, segment="FO")
+                if raw:
+                    os.makedirs("data", exist_ok=True)
+                    with open(FILES["Strike_Selection"], "wb") as f:
+                        f.write(raw)
+                    save_meta("Strike_Selection", label)
+                    st.success(f"Strike Selection: {label}")
+                    st.rerun()
+                else:
+                    st.error("No F&O Bhavcopy found.")
+            _render_manual_upload("Strike_Selection", "Upload Strike Selection (CSV/ZIP)", "fo_strike_up", "Strike Selection")
+            meta = load_meta()
+            if "Strike_Selection" in meta and os.path.exists(FILES["Strike_Selection"]):
+                st.caption(f"📅 Strike Data: {meta['Strike_Selection']}")
 
-        sc_d, sc_b = st.columns([1.3, 1.0])
-        strike_date = sc_d.date_input("Strike Date", value=today_ist - timedelta(days=1), max_value=today_ist, key="fo_strike_date", label_visibility="collapsed")
-        if sc_b.button("📥 Strike", key="fetch_strike_btn", use_container_width=True):
-            with st.spinner("Fetching Strike Selection..."):
-                found, raw, label = fetch_single_nse_bhavcopy(strike_date, segment="FO")
-            if raw:
-                os.makedirs("data", exist_ok=True)
-                with open(FILES["Strike_Selection"], "wb") as f:
-                    f.write(raw)
-                save_meta("Strike_Selection", label)
-                st.success(f"Strike Selection: {label}")
-                st.rerun()
-            else:
-                st.error("No F&O Bhavcopy found.")
-        _render_manual_upload("Strike_Selection", "Upload Strike Selection (CSV/ZIP)", "fo_strike_up", "Strike Selection")
-        meta = load_meta()
-        if "Strike_Selection" in meta and os.path.exists(FILES["Strike_Selection"]):
-            st.caption(f"📅 Strike Data: {meta['Strike_Selection']}")
+            st.subheader("2. Options Bhavcopy (F&O)")
+            fo_range = st.date_input(
+                "F&O OHLC Date / Range",
+                value=(today_ist - timedelta(days=7), today_ist - timedelta(days=1)),
+                max_value=today_ist,
+                key="fo_range_pick",
+            )
+            if st.button("📥 Fetch F&O Range", key="fetch_fo_range_btn", use_container_width=True):
+                if isinstance(fo_range, (list, tuple)):
+                    sd = fo_range[0]
+                    ed = fo_range[1] if len(fo_range) > 1 else sd
+                else:
+                    sd = ed = fo_range
+                with st.spinner(f"Fetching F&O Bhavcopy ({sd} to {ed})..."):
+                    raw, label, err = fetch_nse_bhavcopy_range(sd, ed, segment="FO")
+                if raw:
+                    os.makedirs("data", exist_ok=True)
+                    with open(FILES["FO_Bhavcopy"], "wb") as f:
+                        f.write(raw)
+                    save_meta("FO_Bhavcopy", label)
+                    st.success(f"F&O Data: {label}")
+                    st.rerun()
+                else:
+                    st.error(err)
+            _render_manual_upload("FO_Bhavcopy", "Upload F&O Bhavcopy (CSV/ZIP)", "fo_bhav_up", "F&O Bhavcopy", accept_multiple=True)
+            meta = load_meta()
+            if "FO_Bhavcopy" in meta and os.path.exists(FILES["FO_Bhavcopy"]):
+                st.caption(f"📅 F&O Data: {meta['FO_Bhavcopy']}")
 
-        fo_range = st.date_input(
-            "F&O OHLC Date / Range",
-            value=(today_ist - timedelta(days=7), today_ist - timedelta(days=1)),
-            max_value=today_ist,
-            key="fo_range_pick",
-        )
-        if st.button("📥 Fetch F&O Range", key="fetch_fo_range_btn", use_container_width=True):
-            if isinstance(fo_range, (list, tuple)):
-                sd = fo_range[0]
-                ed = fo_range[1] if len(fo_range) > 1 else sd
-            else:
-                sd = ed = fo_range
-            with st.spinner(f"Fetching F&O Bhavcopy ({sd} to {ed})..."):
-                raw, label, err = fetch_nse_bhavcopy_range(sd, ed, segment="FO")
-            if raw:
-                os.makedirs("data", exist_ok=True)
-                with open(FILES["FO_Bhavcopy"], "wb") as f:
-                    f.write(raw)
-                save_meta("FO_Bhavcopy", label)
-                st.success(f"F&O Data: {label}")
-                st.rerun()
-            else:
-                st.error(err)
-        _render_manual_upload("FO_Bhavcopy", "Upload F&O Bhavcopy (CSV/ZIP)", "fo_bhav_up", "F&O Bhavcopy", accept_multiple=True)
-        meta = load_meta()
-        if "FO_Bhavcopy" in meta and os.path.exists(FILES["FO_Bhavcopy"]):
-            st.caption(f"📅 F&O Data: {meta['FO_Bhavcopy']}")
+        show_spot_uploads = st.checkbox("Spot", value=False, key="chk_ctrl_spot_uploads")
+        if show_spot_uploads:
+            st.subheader("1. Equity (CM) Bhavcopy")
+            cm_d, cm_b = st.columns([1.3, 1.0])
+            cm_date = cm_d.date_input("CM Date", value=today_ist - timedelta(days=1), max_value=today_ist, key="cm_pick_date", label_visibility="collapsed")
+            if cm_b.button("📥 Fetch", key="fetch_cm_btn", use_container_width=True):
+                with st.spinner("Fetching NSE CM Bhavcopy..."):
+                    found, raw, label = fetch_single_nse_bhavcopy(cm_date, segment="CM")
+                if raw:
+                    os.makedirs("data", exist_ok=True)
+                    with open(FILES["CM_Bhavcopy"], "wb") as f:
+                        f.write(raw)
+                    save_meta("CM_Bhavcopy", label)
+                    st.success(f"CM Bhavcopy loaded: {label}")
+                    st.rerun()
+                else:
+                    st.error("No CM Bhavcopy found.")
+            _render_manual_upload("CM_Bhavcopy", "Upload NSE CM Bhavcopy (CSV/ZIP)", "cm_up", "CM Bhavcopy", accept_multiple=True)
+            meta = load_meta()
+            if "CM_Bhavcopy" in meta and os.path.exists(FILES["CM_Bhavcopy"]):
+                st.caption(f"📅 CM Data: {meta['CM_Bhavcopy']}")
 
         st.markdown("---")
         st.header("Auto Refresh")
-        auto_refresh = st.checkbox("Enable Auto-Refresh", value=False)
+        auto_refresh = st.checkbox("Enable Auto-Refresh", value=True)
         refresh_interval = st.slider("Refresh Interval (sec)", min_value=15, max_value=180, value=60)
 
 
@@ -1976,12 +3161,10 @@ htf_candles, htf_target = compute_htfsma_length(
     htf_manual_tf=str(pre_sf["htf_manual_tf"]),
 )
 htf_badge = f"{htf_target} ({htf_candles} bars)" if htf_candles else f"{htf_target} (N/A)"
-mode_label = "OHLCV Candles + LTP" if (use_candles and access_token) else "Bhavcopy / EOD"
 
 render_header(
     provider=api_provider,
     is_live=bool(access_token),
-    data_mode=mode_label,
     htf_info=htf_badge,
     target_exp=header_target_exp,
 )
@@ -2028,14 +3211,7 @@ with tab_eq:
                         label_visibility="collapsed",
                     )
                 else:
-                    spot_scope = st.radio(
-                        "Spot Scope",
-                        options=["All Spot"],
-                        index=0,
-                        horizontal=True,
-                        key="spot_scope_radio_all",
-                        label_visibility="collapsed",
-                    )
+                    spot_scope = "All Spot"
                 use_spot_group = spot_scope == "Selected Group"
                 if use_spot_group:
                     stock_syms = _get_group_symbols(cur_sf["group_sel"])
@@ -2059,7 +3235,7 @@ with tab_eq:
 
                 loaded_spot_c = st.session_state.get("_candles_stocks", {})
                 spot_ltp_map = st.session_state.get("_ltp_snap_stocks", {})
-                key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+                key_field = _key_field(api_provider)
                 visible_insts = stock_insts
                 if cur_sf.get("filter_ltp_on") and spot_ltp_map:
                     min_l = float(cur_sf.get("filter_ltp_val", 0.0))
@@ -2093,18 +3269,15 @@ with tab_eq:
                         st.rerun()
 
                 _render_kpis(df_stocks, cur_sf, scope_label=scope_label)
-                _render_styled_table(
-                    f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
-                    df_stocks, cur_sf, key_prefix="js_stocks", include_fo_cols=False,
-                )
 
+            df_idx = pd.DataFrame()
+            idx_sf = dict(cur_sf, filter_ltp_on=False)
             if cur_sf["show_idx_tb"]:
                 idx_cache_sig = _file_sig(NSE_JSON_PATH)
                 if st.session_state.get("_idx_inst_sig") != idx_cache_sig:
                     st.session_state["_idx_inst_list"] = resolve_index_instruments(idx_df)
                     st.session_state["_idx_inst_sig"] = idx_cache_sig
                 idx_insts = st.session_state["_idx_inst_list"]
-                idx_sf = dict(cur_sf, filter_ltp_on=False)
                 df_idx = run_equity_index_scan(
                     idx_insts, idx_sf, api_provider, access_token, ws_creds,
                     use_candles=use_candles, cm_ohlc_map={},
@@ -2112,9 +3285,32 @@ with tab_eq:
                 )
                 if not cur_sf["show_stock_tb"] and not df_idx.empty:
                     _render_kpis(df_idx, idx_sf, scope_label="Sector Indices")
+
+            if cur_sf["show_stock_tb"] and cur_sf["show_idx_tb"]:
+                c_stk, c_idx = st.columns(2)
+                with c_stk:
+                    _render_styled_table(
+                        f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
+                        df_stocks, cur_sf, key_prefix="js_stocks", include_fo_cols=False,
+                        charts_map=st.session_state.get("_charts_stocks"),
+                    )
+                with c_idx:
+                    _render_styled_table(
+                        f"INDICES  |  TF: {cur_sf['scan_tf']}",
+                        df_idx, idx_sf, key_prefix="js_indices", include_fo_cols=False,
+                        charts_map=st.session_state.get("_charts_indices"),
+                    )
+            elif cur_sf["show_stock_tb"]:
+                _render_styled_table(
+                    f"STOCKS: {scope_label}  |  TF: {cur_sf['scan_tf']}",
+                    df_stocks, cur_sf, key_prefix="js_stocks", include_fo_cols=False,
+                    charts_map=st.session_state.get("_charts_stocks"),
+                )
+            elif cur_sf["show_idx_tb"]:
                 _render_styled_table(
                     f"INDICES  |  TF: {cur_sf['scan_tf']}",
                     df_idx, idx_sf, key_prefix="js_indices", include_fo_cols=False,
+                    charts_map=st.session_state.get("_charts_indices"),
                 )
 
         render_eq_tab()
@@ -2161,14 +3357,7 @@ with tab_fo:
                             label_visibility="collapsed",
                         )
                     else:
-                        opt_scope = st.radio(
-                            "Options Scope",
-                            options=["All F&O"],
-                            index=0,
-                            horizontal=True,
-                            key="fo_scope_radio_all",
-                            label_visibility="collapsed",
-                        )
+                        opt_scope = "All F&O"
                     use_group_scope = opt_scope == "Selected Group"
                     if use_group_scope and fo_sf["group_sel"] != "All Groups":
                         grp_syms = set(_get_group_symbols(fo_sf["group_sel"]))
@@ -2197,7 +3386,7 @@ with tab_fo:
                     )
                     exp_str = target_exp.strftime("%d-%b-%Y") if target_exp is not None else ""
 
-                    key_field = "upstox_key" if api_provider == "Upstox" else "definedge_key"
+                    key_field = _key_field(api_provider)
                     loaded_c = st.session_state.get("_fo_candles", {})
                     scoped_keys = scoped_df[key_field].dropna().unique().tolist()
                     loaded_cnt = sum(1 for k in scoped_keys if k in loaded_c)
@@ -2232,6 +3421,7 @@ with tab_fo:
                                 "symbol": k,
                                 "upstox_key": rec["upstox_key"],
                                 "definedge_key": rec["definedge_key"],
+                                "aliceblue_key": rec.get("aliceblue_key", ""),
                             })
                         cmap = _fetch_candles_with_progress(
                             insts, access_token, api_provider,
@@ -2244,27 +3434,32 @@ with tab_fo:
                         st.rerun()
 
                     layout_view = fo_sf.get("layout", "↔️ Split")
+                    fo_charts = st.session_state.get("_fo_charts")
                     if layout_view == "↔️ Split":
                         c1, c2 = st.columns(2)
                         with c1:
                             _render_styled_table(
                                 "📈 Calls (CE)", df_res[df_res["OptionType"] == "CE"],
                                 fo_sf, key_prefix="js_fo_ce", include_fo_cols=True,
+                                charts_map=fo_charts,
                             )
                         with c2:
                             _render_styled_table(
                                 "📉 Puts (PE)", df_res[df_res["OptionType"] == "PE"],
                                 fo_sf, key_prefix="js_fo_pe", include_fo_cols=True,
+                                charts_map=fo_charts,
                             )
                     elif layout_view == "📈 CE Max":
                         _render_styled_table(
                             "📈 Calls (CE)", df_res[df_res["OptionType"] == "CE"],
                             fo_sf, key_prefix="js_fo_ce", include_fo_cols=True,
+                            charts_map=fo_charts,
                         )
                     elif layout_view == "📉 PE Max":
                         _render_styled_table(
                             "📉 Puts (PE)", df_res[df_res["OptionType"] == "PE"],
                             fo_sf, key_prefix="js_fo_pe", include_fo_cols=True,
+                            charts_map=fo_charts,
                         )
 
                 render_fo_tab()
