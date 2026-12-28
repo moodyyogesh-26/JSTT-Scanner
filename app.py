@@ -1798,7 +1798,8 @@ def _render_styled_table(
 
     const parts = [];
 
-    // Day boundaries (shared dotted vertical separators across both panes, just like TradingView)
+    // Day boundaries (vertical dotted session lines ONLY on 15m and 30m timeframes)
+    const showSessionLines = (data.tf_s === 900 || data.tf_s === 1800);
     const dayStarts = [];
     let prevDayKey = null;
     for (let i = 0; i < n; i++) {{
@@ -1806,8 +1807,10 @@ def _render_styled_table(
       const dk = d.getUTCFullYear() + "-" + d.getUTCMonth() + "-" + d.getUTCDate();
       if (prevDayKey !== null && dk !== prevDayKey) {{
         dayStarts.push({{ idx: i, day: String(d.getUTCDate()) }});
-        const sx = (xAt(i) - slotW * 0.5).toFixed(1);
-        parts.push('<line x1="'+sx+'" y1="'+pT+'" x2="'+sx+'" y2="'+(H-xAxisH)+'" stroke="'+(HC.dark?"rgba(148,163,184,0.28)":"rgba(100,116,139,0.42)")+'" stroke-width="0.9" stroke-dasharray="1.5,2.5"/>');
+        if (showSessionLines) {{
+          const sx = (xAt(i) - slotW * 0.5).toFixed(1);
+          parts.push('<line x1="'+sx+'" y1="'+pT+'" x2="'+sx+'" y2="'+(H-xAxisH)+'" stroke="'+(HC.dark?"rgba(148,163,184,0.28)":"rgba(100,116,139,0.42)")+'" stroke-width="0.9" stroke-dasharray="1.5,2.5"/>');
+        }}
       }} else if (prevDayKey === null) {{
         dayStarts.push({{ idx: i, day: String(d.getUTCDate()), first: true }});
       }}
