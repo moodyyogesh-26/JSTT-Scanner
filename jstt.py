@@ -24,7 +24,7 @@ SMMA_FAST_LEN = 11
 SMMA_SLOW_LEN = 21
 
 # Supported timeframes in the web scanner
-SCAN_TF_OPTIONS = ["5", "15", "30", "60", "120", "240", "D"]
+SCAN_TF_OPTIONS = ["2", "3", "5", "10", "15", "30", "60", "120", "240", "D"]
 HTF_TF_OPTIONS = ["15", "30", "60", "120", "240", "1D", "1W", "1M"]
 MA_TYPE_OPTIONS = ["EMA", "SMA", "WMA", "RMA"]
 PERIOD_OPTIONS = ["PD", "PW", "PM"]
@@ -172,8 +172,10 @@ def get_higher_timeframe(tf: str) -> Optional[str]:
     k = normalize_tf_key(tf)
     mapping = {
         "1": "3",
+        "2": "5",
         "3": "15",
         "5": "15",
+        "10": "30",
         "15": "60",
         "30": "120",
         "60": "240",
@@ -194,8 +196,10 @@ def timeframe_in_seconds(tf: str) -> int:
     k = normalize_tf_key(tf)
     table = {
         "1": 60,
+        "2": 120,
         "3": 180,
         "5": 300,
+        "10": 600,
         "15": 900,
         "30": 1800,
         "60": 3600,

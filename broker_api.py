@@ -290,10 +290,14 @@ def fetch_ltp(
                         for k, v in data.get("data", {}).items():
                             price = float(v.get("last_price", 0.0) or 0.0)
                             if price > 0:
-                                results[k.replace(":", "|")] = price
+                                nk = k.replace(":", "|")
+                                results[nk] = price
+                                results[nk.upper()] = price
                                 token = v.get("instrument_token")
                                 if token:
-                                    results[token.replace(":", "|")] = price
+                                    nt = token.replace(":", "|")
+                                    results[nt] = price
+                                    results[nt.upper()] = price
             except Exception:
                 pass
         return results
@@ -428,7 +432,12 @@ def _jstt_lookback_days(scan_tf: str, bo_mode: str = "PD", max_back_days: int = 
     if tf_u in ("30", "60"):
         base = 85 if bo_mode == "PM" else 65
         return base + extra_back
-    # 5m / 15m intraday: keep payload compact & fast while covering HTFSMA(84) + warmup + BO
+    if tf_u in ("2", "3"):
+        # Short intraday TFs: keep range compact for fast loads & Upstox limits
+        if bo_mode == "PD" and int(max_back_days) <= 3:
+            return 10
+        return min(18, max(12, 10 + extra_back))
+    # 5m / 10m / 15m intraday: keep payload compact & fast while covering HTFSMA(84) + warmup + BO
     if bo_mode == "PD" and int(max_back_days) <= 3:
         return 20
     if bo_mode == "PW" and int(max_back_days) <= 5:
@@ -654,7 +663,10 @@ def _upstox_fetch_30m_chunked(
 
 
 UPSTOX_V3_TF_MAP: Dict[str, Tuple[str, str]] = {
+    "2": ("minutes", "2"),
+    "3": ("minutes", "3"),
     "5": ("minutes", "5"),
+    "10": ("minutes", "10"),
     "15": ("minutes", "15"),
     "30": ("minutes", "30"),
     "60": ("hours", "1"),
